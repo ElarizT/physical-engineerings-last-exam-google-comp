@@ -54,7 +54,9 @@ layer. `requirements` is a ledger held by the harness, not the context: each
 binding requirement, its source, and later how it was verified. It is
 re-attached after every compaction. `finish` is the only way to hand in; a
 plain-text stop is challenged once, which closes the "stopped mid-task"
-failure. Deterministic checkpoints catch loops, a missing deliverable after 40
+failure. And because the project's document store takes uploads as base64,
+which no model can type for a Word file, the model passes `@base64:/path` and
+the harness sends the bytes. Deterministic checkpoints catch loops, a missing deliverable after 40
 steps, and low time.
 
 **Gate (code).** On `finish`, every new or changed file is opened as a loader

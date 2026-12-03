@@ -79,12 +79,16 @@ every key result and determination with values and units, the assumptions, and a
 You have about {minutes} minutes in total; the time left is shown after tool results. Use what the work needs: \
 finishing early with verified deliverables is good, finishing without them is not."""
 
+FILE_ARGUMENT = """ To give a tool the content of a file (uploading or attaching a document), pass \
+`@base64:/absolute/path` as that parameter's value, or `@text:/absolute/path` for a text parameter: the harness \
+replaces it with the file's content. Never type base64 yourself."""
+
 MCP_DIRECT = """
-- Project systems: the functions named <server>__<tool> operate the project's own applications."""
+- Project systems: the functions named <server>__<tool> operate the project's own applications.""" + FILE_ARGUMENT
 
 MCP_CATALOG = """
 - Project systems: the project's own applications are operated through the tools listed below by server. Call \
-mcp_find to see a tool's parameters, then mcp_call to run it.
+mcp_find to see a tool's parameters, then mcp_call to run it.""" + FILE_ARGUMENT + """
 {catalog}"""
 
 BRIEFING_HEAD = """
@@ -100,7 +104,9 @@ metadata) exist only behind these tools: READ them as part of the record (cases,
 the deciding fact or the latest instruction), and PERFORM the requested actions there (log an item, record a \
 determination, update or close a case, send or file something). Do exactly what was asked, once; then read the \
 record back to confirm the state. "File it in folder X of the document store" means the file must end up in that \
-folder.""",
+folder of that system: build the document as a file first, then upload it with the store's own tool, passing the \
+content as `@base64:/absolute/path`, and list the folder afterwards to confirm it arrived. Keep the copy on disk too \
+where the request names a path.""",
     "docx": """Word deliverables. Build with python-docx (or fill the provided template with it, keeping its headings, \
 header block and section order). Put key values in body text or real tables, not in images or text boxes. After \
 saving, re-open the file, extract its text and confirm that every required section, name, date and number is \

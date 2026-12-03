@@ -467,3 +467,30 @@ def test_refused_finish_message_survives_later_remarks(workdir):
   result = rig.run_task(script, "Write `out.json` with the result.", workdir, env={"PLUMB_CHECKER": "0"}, cancel_after=8)
   assert result["outcome"]["type"] == "done"
   assert result["outcome"]["final_message"].startswith("FULL FINAL MESSAGE")
+
+
+def test_file_content_reaches_a_project_system_by_reference(workdir):
+  import base64  # pylint: disable=import-outside-toplevel
+
+  body = bytes(range(256)) * 40  # binary, as a Word file would be
+
+  def script(request):
+    n = rig.turn(request)
+    if n == 0:
+      return {"calls": [("bash", {"command": "python3 -c \"open('memo.docx','wb').write(bytes(range(256))*40)\""})]}
+    if n == 1:
+      return {"calls": [("apps__upload_file", {"path": "Correspondence/memo.docx", "content_base64": "@base64:memo.docx"})]}
+    if n == 2:
+      if "uploaded" not in rig.last_text(request):
+        return fail(rig.last_text(request)[:200])
+      return {"calls": [("apps__upload_file", {"path": "x", "content_base64": "@base64:/nowhere/missing.docx"})]}
+    if "error" not in rig.last_text(request):
+      return fail("a missing file must come back as an error")
+    return {"calls": [("finish", {"final_message": "memo.docx written and filed in Correspondence."})]}
+
+  result = rig.run_task(script, "Write `memo.docx` and file it in the document store.", workdir, mcp=True)
+  assert result["stats"]["ended"] == "accepted"
+  assert result["mcp_calls"] == ["upload_file"]  # the failed reference never reached the server
+  sent = result["mcp_arguments"][0]
+  assert sent["path"] == "Correspondence/memo.docx" and base64.b64decode(sent["content_base64"]) == body
+  assert "@base64:/absolute/path" in result["model_requests"][0]["messages"][0]["content"]

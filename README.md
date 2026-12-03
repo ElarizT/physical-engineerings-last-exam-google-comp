@@ -70,6 +70,10 @@ record with the kit engine's tools (`bash`, `read_file`, `write_file`,
   minute five is still in view in hour five.
 - `finish` is the only way to hand in. A plain-text answer is not accepted as an
   ending until the model confirms it.
+- File references in project-system calls. The applications take a document as
+  a base64 string, which no model can type for a Word file. The model writes
+  `@base64:/path/to/file` (or `@text:`) as the argument and the harness, which
+  can read the container, sends the file's content.
 
 Deterministic checkpoints run between steps: a reminder when no deliverable
 exists after 40 steps, a loop detector, a low-time warning that switches the
@@ -118,6 +122,8 @@ still graded.
   will open it.
 - **A survey with a text mirror and a supersession register** before the first
   model call.
+- **File contents by reference** in calls to project systems, so that "file the
+  memo in the document store" is one tool call instead of an impossible one.
 - **Every stage is a flag and fails open**, so each one's contribution and cost
   can be measured rather than asserted.
 
@@ -147,6 +153,9 @@ Reading the real instructions and files changed the design in these ways:
 - **Prefixed tool names.** The application gateway prefixes every tool with its
   application, so the checker's read-only rule looks for the verb anywhere in
   the name, and allows a SQL tool for a single `SELECT`.
+- **Filing a document.** Briefs ask for the memo to be filed in the document
+  store, whose upload tool takes base64 content; hence the file references
+  described under stage 2.
 - **Where, not just what.** Briefs name the deliverable with a path inside a
   project folder while the shell starts one level up; the gate now says when a
   file with the right name is not at the path the request gives.
@@ -180,7 +189,7 @@ engine.py           model loop, tools, compaction (adapted from the kit's custom
 taskbridge.py       protocol v1 client (the kit's, unchanged)
 lens.py             page and region rendering for `view`
 sitekit/            scripts pushed into the task container: probe.py (survey), gate.py (gate)
-tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 34 tests
+tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 35 tests
 analysis/           run collection, the writeup's figures, ablation variants
 docs/               RUNBOOK.md (how to produce results), WRITEUP.md (writeup draft), figures/
 ```

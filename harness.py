@@ -22,6 +22,7 @@ and every stage fails open: if a stage breaks, the run continues without it.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -135,6 +136,31 @@ def scrub(value: Any) -> Any:
     return [scrub(v) for v in value]
   if isinstance(value, dict):
     return {scrub(k): scrub(v) for k, v in value.items()}
+  return value
+
+
+FILE_REFERENCE = re.compile(r"@(base64|text):(\S.*)", re.S)
+
+
+async def expand_file_arguments(value: Any, read: Any) -> Any:
+  """Replaces `@base64:/path` and `@text:/path` argument values with that file's content.
+
+  Project systems take a document as a base64 string. No model can type the
+  base64 of a Word file, so the model names the file and the harness, which can
+  read the container, supplies the bytes.
+  """
+  if isinstance(value, str):
+    match = FILE_REFERENCE.fullmatch(value.strip())
+    if not match:
+      return value
+    data = await read(match.group(2).strip())
+    if match.group(1) == "base64":
+      return base64.b64encode(data).decode("ascii")
+    return data.decode("utf-8", "replace")
+  if isinstance(value, list):
+    return [await expand_file_arguments(v, read) for v in value]
+  if isinstance(value, dict):
+    return {k: await expand_file_arguments(v, read) for k, v in value.items()}
   return value
 
 
@@ -915,6 +941,9 @@ class Worker(engine.Agent):
     total["cached"] += (
         getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0
     )
+
+  async def mcp_arguments(self, args: Any) -> Any:
+    return await expand_file_arguments(args, lambda path: self.session.read_file(self.path(path)))
 
   async def complete(self, tool_choice: str = "auto", reserve: float | None = None, head: str | None = None):
     if reserve is None and self.phase_deadline is not None:

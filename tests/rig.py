@@ -110,11 +110,13 @@ class McpStub:
       {"name": "secret_word", "description": "Returns the secret word.", "inputSchema": {"type": "object", "properties": {}}},
       {"name": "list_cases", "description": "Lists the cases in the tracker.", "inputSchema": {"type": "object", "properties": {}}},
       {"name": "close_case", "description": "Closes a case.", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+      {"name": "upload_file", "description": "Uploads a file to the document store.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "content_base64": {"type": "string"}}, "required": ["path"]}},
   ]
 
   def __init__(self):
     self.port = free_port()
     self.calls: list[str] = []
+    self.arguments: list[dict] = []
     stub = self
 
     class Handler(BaseHTTPRequestHandler):
@@ -135,7 +137,9 @@ class McpStub:
           result = {"tools": stub.TOOLS}
         elif method == "tools/call":
           stub.calls.append(params.get("name"))
-          text = {"secret_word": "MCP-TESTWORD", "list_cases": "CASE-1 open; CASE-2 closed", "close_case": "closed"}.get(params.get("name"), "?")
+          stub.arguments.append(params.get("arguments") or {})
+          text = {"secret_word": "MCP-TESTWORD", "list_cases": "CASE-1 open; CASE-2 closed", "close_case": "closed",
+                  "upload_file": "uploaded"}.get(params.get("name"), "?")
           result = {"content": [{"type": "text", "text": text}]}
         else:
           result = {}
@@ -289,6 +293,7 @@ def run_task(
       "usage": evaluator.usage,
       "model_requests": model_stub.requests,
       "mcp_calls": mcp_stub.calls if mcp_stub else [],
+      "mcp_arguments": mcp_stub.arguments if mcp_stub else [],
       "server_log": server_log,
       "stats": stats,
   }

@@ -27,6 +27,8 @@ Changes made for plumbline (everything else is unchanged):
   * `marked` puts Claude's cache mark on the closing text part of a message
     that carries pictures;
   * the MCP client announces itself as `plumbline`;
+  * `run_tool` passes MCP arguments through `mcp_arguments` (a no-op here), so
+    the harness can fill in file contents the model referred to by path;
   * the script entry point at the bottom was removed (`serve.py` is the entry).
 
 The agent loop that plumbline actually runs lives in `harness.py`
@@ -1537,6 +1539,10 @@ class Agent:
         MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
+  async def mcp_arguments(self, args: Any) -> Any:
+    """Hook: the arguments actually sent to an MCP tool (unchanged here)."""
+    return args
+
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
@@ -1557,7 +1563,7 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        return clip(await server.call(t["name"], await self.mcp_arguments(args)))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       handler = {
