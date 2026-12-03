@@ -85,6 +85,16 @@ actually found on disk. Every exit path (time-out, cancel, outage, a bug in any
 stage) ends in `done`, because deliverables on disk are still graded. Every
 stage fails open.
 
+**Checked on real records before any model call.** The survey and the gate ran
+on the project files of all 29 dev tasks (1,600 files): median 1.5 s per
+survey, and the gate reported no genuine input file as unreadable. That
+exercise changed the design. A brief that requires live spreadsheet formulas
+made "formula without a cached value" advice instead of a defect; current
+standards that say what they supersede made us take status markers from file
+names, not body text; and briefs that name a deliverable inside a project
+folder while the shell starts one level up added a where-is-it check to the
+gate.
+
 ## 3. Results on the dev set
 
 ⟦FILL: one sentence with the headline, e.g. mean score, cost per task, and the

@@ -18,11 +18,12 @@ office. plumbline builds that process around one model.
 | Dependencies | `openai`, `websockets`, `pymupdf`, `pillow` (pinned in `requirements.txt`) |
 | Licence | Apache-2.0 |
 
-> **Status of the numbers.** This repository was built and tested without access
-> to the competition's models or the gated task dataset. Everything below
-> describes what the code does and what its tests verify. No dev-set score is
-> claimed anywhere in this repository until `artifacts/` has been produced by
-> `eval/run.py`; [`docs/RUNBOOK.md`](docs/RUNBOOK.md) lists the commands.
+> **Status of the numbers.** This repository was built without access to the
+> competition's models, so no task has been run end to end and no dev-set score
+> is claimed anywhere in it until `artifacts/` has been produced by
+> `eval/run.py` ([`docs/RUNBOOK.md`](docs/RUNBOOK.md) lists the commands). The
+> stages that need no model were run on the project files of all 29 dev tasks;
+> see [Checked against the dev projects](#checked-against-the-dev-projects).
 
 ## Why this shape
 
@@ -120,6 +121,36 @@ still graded.
 - **Every stage is a flag and fails open**, so each one's contribution and cost
   can be measured rather than asserted.
 
+## Checked against the dev projects
+
+The survey and the gate need no model, so they were run directly on the project
+files of the 29 dev tasks (1,600 files; graders and reference files were not
+downloaded or read).
+
+| | |
+|---|---|
+| Survey time per task | median 1.5 s, slowest 6.1 s |
+| Documents mirrored to text | 1,231 |
+| Gate run over every input file as if it were a deliverable | 0 files reported unreadable, 67 advisories (4 %) |
+
+Reading the real instructions and files changed the design in these ways:
+
+- **Live formulas.** One brief requires formulas that its reviewer recalculates,
+  and 19 genuine input workbooks hold formulas without stored results. "A
+  formula has no cached value" is therefore advice that defers to the request,
+  not a defect.
+- **Status markers.** Current standards routinely say what they supersede, so a
+  marker is taken from the file name (the file's own status) or, as a question,
+  from the document's opening lines; the active form "supersedes" is ignored.
+- **Linked roots.** Task images link `/filesystem` and `/app/files` to each
+  other. Roots are resolved before walking so nothing is listed twice.
+- **Prefixed tool names.** The application gateway prefixes every tool with its
+  application, so the checker's read-only rule looks for the verb anywhere in
+  the name, and allows a SQL tool for a single `SELECT`.
+- **Where, not just what.** Briefs name the deliverable with a path inside a
+  project folder while the shell starts one level up; the gate now says when a
+  file with the right name is not at the path the request gives.
+
 ## Settings
 
 All are environment variables read at start-up; set them under `env:` in
@@ -149,7 +180,7 @@ engine.py           model loop, tools, compaction (adapted from the kit's custom
 taskbridge.py       protocol v1 client (the kit's, unchanged)
 lens.py             page and region rendering for `view`
 sitekit/            scripts pushed into the task container: probe.py (survey), gate.py (gate)
-tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 31 tests
+tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 34 tests
 analysis/           run collection, the writeup's figures, ablation variants
 docs/               RUNBOOK.md (how to produce results), WRITEUP.md (writeup draft), figures/
 ```

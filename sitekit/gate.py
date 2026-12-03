@@ -32,9 +32,11 @@ SKIP_DIRS = {
     ".helpers_cache", ".apps_data", ".npm", ".local",
 }
 OFF_LIMITS = re.compile(r"(^|/)(tests?|graders?|solutions?|oracle|reference_solution)(/|$)", re.I)
+# What unfinished work looks like. The capitals are deliberate: prose may say "placeholder" or "xxx".
 PLACEHOLDER = re.compile(
-    r"\b(TODO|FIXME|XXX+|lorem ipsum|PLACEHOLDER)\b|\[(insert|your|fill in|to be (added|completed))[^\]]{0,60}\]"
-    r"|<<[^<>\n]{1,60}>>|\{\{[^{}\n]{1,60}\}\}", re.I)
+    r"\b(?:TODO|FIXME|TBD|TBA|TBC|XXX+|PLACEHOLDER)\b"
+    r"|(?i:\blorem ipsum\b|\[(?:insert|your|fill in|to be)[^\]]{0,60}\]|<(?:fill in|insert|your)[^<>\n]{0,40}>)"
+    r"|<<[^<>\n]{1,60}>>|\{\{[^{}\n]{1,60}\}\}")
 BAD_NUMBER = re.compile(r"(?<![A-Za-z])(nan|NaN|inf|-inf|Infinity)(?![A-Za-z])|#(REF|DIV/0|VALUE|NAME\?|N/A|NUM)!?")
 SCRATCH_NAME = re.compile(
     r"(^|/)(tmp|temp|scratch|work|wip|debug|backup)/|\.(log|bak|tmp|pyc|swp|orig)$|~\$|(^|/)\.~lock|(^|/)test_[^/]*\.py$",
@@ -114,10 +116,12 @@ def check_xlsx(report, where, data):
   if cells == 0:
     report.a(where, "has no filled cells")
   if uncached:
-    report.b(where, (
-        "%d of %d formula cells have no stored result. A grader that reads cell values (openpyxl "
-        "data_only, pandas) sees them as EMPTY. Write the computed numbers as values, or recalculate and "
-        "re-save the workbook (e.g. LibreOffice headless) and confirm the values load." % (uncached, formulas)))
+    report.a(where, (
+        "%d of %d formula cells have no stored result (normal for a workbook written by openpyxl). That is "
+        "right where the request asks for live formulas that its reviewer recalculates: leave them. Where the "
+        "workbook is read for its VALUES (openpyxl data_only, pandas), these cells read as EMPTY: then write the "
+        "computed numbers, or recalculate and re-save if a spreadsheet application is installed. Go by what the "
+        "request says about formulas." % (uncached, formulas)))
   if errors:
     report.a(where, "%d cells hold Excel error values (#REF!, #DIV/0!, ...)" % errors)
   try:
@@ -177,14 +181,17 @@ def check_csv(report, where, data):
   except Exception as exc:  # pylint: disable=broad-except
     report.b(where, "does not parse as CSV (%s)" % str(exc)[:80])
     return ""
-  rows = [r for r in rows if r]
+  rows = [r for r in rows if r and not r[0].lstrip().startswith("#")]  # comment lines are not records
   if len(rows) < 2:
     report.a(where, "has %d row(s) including the header" % len(rows))
   widths = {}
   for r in rows:
     widths[len(r)] = widths.get(len(r), 0) + 1
-  if len(widths) > 1:
-    report.a(where, "rows have differing column counts %s" % sorted(widths.items()))
+  usual = max(widths, key=widths.get) if widths else 0
+  odd = [n for n, r in enumerate(rows, 1) if len(r) != usual]
+  if odd and not (len(odd) <= 2 and odd[-1] <= 2):  # one or two title lines above the header are common
+    report.a(where, "%d of %d rows do not have the usual %d columns (first at row %d)" % (
+        len(odd), len(rows), usual, odd[0]))
   if BAD_NUMBER.search(text):
     report.a(where, "contains NaN / inf / spreadsheet-error tokens")
   scan_text(report, where, text)
@@ -270,7 +277,7 @@ def check_zip(report, where, data, expected, depth=0):
           "re-zip without the folder." % next(iter(tops))))
   for info in infos[:200]:
     inner = "%s!%s" % (where, info.filename)
-    if info.file_size == 0:
+    if info.file_size == 0 and not os.path.basename(info.filename).startswith("."):
       report.b(inner, "is empty (0 bytes)")
       continue
     if info.file_size > 60_000_000 or depth > 1:
@@ -320,14 +327,17 @@ def check_bytes(report, where, path, data, expected, depth=0):
 def walk(roots, excludes, old_links):
   """Files under the roots, in the survey's order. Folders the survey closed arrive in `excludes`."""
   out = {}
+  walked = []  # real paths of the roots already covered, exactly as the survey does it
   for root in roots:
-    if not os.path.isdir(root) or OFF_LIMITS.search(root):
+    real = os.path.realpath(root)
+    if not os.path.isdir(root) or OFF_LIMITS.search(root) or inside(real, walked):
       continue
     for base, dirs, names in os.walk(root, followlinks=False):
       dirs[:] = sorted(
           d for d in dirs
           if d not in SKIP_DIRS
-          and not any(os.path.join(base, d) == e or os.path.join(base, d).startswith(e + "/") for e in excludes))
+          and not any(os.path.join(base, d) == e or os.path.join(base, d).startswith(e + "/") for e in excludes)
+          and not inside(os.path.realpath(os.path.join(base, d)), walked))
       for name in sorted(names):
         path = os.path.join(base, name)
         if os.path.islink(path):
@@ -343,7 +353,12 @@ def walk(roots, excludes, old_links):
         out[path] = {"s": st.st_size, "m": int(st.st_mtime * 1000)}
         if len(out) >= MAX_FILES:
           return out
+    walked.append(real)
   return out
+
+
+def inside(path, parents):
+  return any(path == p or path.startswith(p.rstrip("/") + "/") for p in parents)
 
 
 def main():
@@ -382,7 +397,8 @@ def main():
     if quick:
       continue
     if st["s"] == 0:
-      report.b(path, "is empty (0 bytes)")
+      if not os.path.basename(path).startswith(".") and os.path.basename(path) != "__init__.py":
+        report.b(path, "is empty (0 bytes)")
       continue
     if st["s"] > 200_000_000:
       continue
@@ -405,7 +421,27 @@ def main():
           present.update(os.path.basename(m).lower() for m in zipfile.ZipFile(path).namelist())
         except Exception:  # pylint: disable=broad-except
           pass
+  for e in expected:  # a full path the request gives may lie outside the surveyed folders
+    if e.startswith("/") and os.path.isfile(e):
+      present.add(os.path.basename(e).lower())
   missing = [e for e in expected if os.path.basename(e).lower() not in present]
+  # a file with the right name in another place than the request names is, to a grader, a missing file
+  for e in expected:
+    if "/" not in e.strip("./"):
+      continue
+    base = os.path.basename(e).lower()
+    found = sorted(p for p in now if os.path.basename(p).lower() == base)
+    if not found:
+      continue
+    if e.startswith("/"):
+      placed = os.path.isfile(e)
+    else:
+      placed = any(p.endswith("/" + e.lstrip("./")) for p in found)
+    if not placed:
+      report.a(found[0], (
+          "the request names this file as `%s`, and no file is at that location; this one is at %s. Graders "
+          "open the exact path: put the file where the request says (relative paths in a request are usually "
+          "relative to the project folder it names, not to the shell's starting directory)." % (e, found[0])))
   result = {
       "ok": True,
       "files": report.files,

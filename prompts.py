@@ -69,7 +69,9 @@ and the project record only.
 BEFORE finish
 - Open each deliverable from disk the way a stranger would (parse the docx/xlsx/pdf/zip/json again) and check it \
 against your scope list: every required file, section, row, key and name present; numbers consistent across files.
-- Spreadsheets: cells must hold computed VALUES (a formula with no stored result reads as empty to a program).
+- Spreadsheets: follow what the request says about formulas. Where it wants live formulas, write formulas and \
+leave them. Otherwise cells must hold computed VALUES: a formula written by openpyxl has no stored result and reads \
+as empty to a program.
 - Remove strays from deliverable folders.
 - Final message: a self-contained account for a reader who may see nothing else: what you delivered and where, \
 every key result and determination with values and units, the assumptions, and anything unresolved.
@@ -103,9 +105,11 @@ folder.""",
 header block and section order). Put key values in body text or real tables, not in images or text boxes. After \
 saving, re-open the file, extract its text and confirm that every required section, name, date and number is \
 present. Name the file exactly as requested.""",
-    "xlsx": """Excel deliverables. Use openpyxl. Write computed values into cells; if formulas are wanted as well, \
-recalculate and re-save (LibreOffice headless) and confirm with openpyxl data_only=True that every formula cell has \
-a value. Keep the template's sheet names, header row and column order exactly; one record per row; no merged cells \
+    "xlsx": """Excel deliverables. Use openpyxl. Go by what the request says about formulas: where it asks for live \
+formulas (a reviewer recalculates and changes inputs), write formulas with plain cell references and do not replace \
+them with numbers; where nothing is said, write the computed values, because a formula saved by openpyxl carries no \
+stored result and reads as empty to pandas or openpyxl data_only (recalculating with LibreOffice headless fixes \
+that when it is installed). Keep the template's sheet names, header row and column order exactly; one record per row; no merged cells \
 or notes inside data ranges; numbers as numbers, not text.""",
     "zip": """Archive deliverables. Build the archive from a clean staging folder in scratch space, with exactly the \
 requested member names at the requested level (usually the archive root: zip from inside the folder). No extra \

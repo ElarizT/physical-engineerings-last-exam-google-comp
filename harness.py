@@ -41,6 +41,9 @@ import taskbridge
 
 KIT = pathlib.Path(__file__).resolve().parent / "sitekit"
 KIT_DIR = "/tmp/.ple-kit"
+# Folders of the benchmark's own machinery in a task container (application servers and their task
+# definitions): never part of a project record, never a place for deliverables.
+HARNESS_DIRS = ["/app/tools", "/app/tasks"]
 SCRATCH_CANDIDATES = ["/tmp/ple-work", "/var/tmp/ple-work", "/dev/shm/ple-work"]
 SYSTEM_DIRS = {
     "usr", "etc", "bin", "sbin", "lib", "lib32", "lib64", "proc", "sys", "dev", "var", "opt", "run", "boot", "tmp",
@@ -53,9 +56,17 @@ NAME_RE = re.compile(
 OFF_LIMITS = re.compile(r"(^|/)(tests?|graders?|solutions?|oracle|reference_solution)(/|$)", re.I)
 # The checking engineer may call a project-system tool only when its name says it reads.
 READ_VERB = {
-    "get", "list", "search", "read", "find", "fetch", "query", "show", "count", "view", "describe", "lookup",
-    "check", "status", "info", "details", "export", "download", "browse", "summary", "summarize", "history", "open",
+    "get", "list", "search", "read", "find", "fetch", "query", "show", "count", "view", "describe", "lookup", "check",
 }
+# Words that make a tool a writer wherever they stand in its name (`find_and_replace`, `list_formatting`).
+ALSO_WRITES = {
+    "replace", "merge", "split", "sort", "transpose", "fill", "transform", "reorder", "duplicate", "pivot", "unpivot",
+    "convert", "export", "generate", "batch", "formatting", "login", "shell",
+}
+READ_SQL = re.compile(r"^\s*(select|show|describe|desc|explain|with)\b", re.I)
+WRITE_SQL = re.compile(
+    r"\b(insert|update|delete|drop|alter|create|truncate|replace|grant|revoke|call|set|load|rename|lock|into\s+outfile)\b",
+    re.I)
 WRITE_VERB = re.compile(
     r"(^|_)(create|update|delete|remove|send|post|write|set|add|close|move|upload|reply|edit|patch|put|insert|"
     r"append|schedule|cancel|mark|assign|log|save|rename|copy|execute|run|exec|forward|draft|archive|restore|"
@@ -127,11 +138,25 @@ def scrub(value: Any) -> Any:
   return value
 
 
-def reads_only(tool: str) -> bool:
-  """Whether an MCP tool's name says it only reads (`get_case`, `listDocuments`, `search-mail`)."""
+def reads_only(tool: str, spec: dict[str, Any] | None = None, arguments: Any = None) -> bool:
+  """Whether calling this project-system tool can only read.
+
+  Gateways prefix tool names with the application (`mail_list_mails`, `tracker__getCase`), so the verb is looked
+  for anywhere in the name: a reading verb must be there and no writing word may be. A tool that declares itself
+  read-only is believed. A SQL tool is allowed for a single read-only statement.
+  """
+  hint = ((spec or {}).get("annotations") or {}).get("readOnlyHint")
+  if hint is True:
+    return True
   name = tool.split("__", 1)[-1]
   words = [w.lower() for w in re.findall(r"[A-Za-z][a-z]*|\d+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name))]
-  return bool(words) and words[0] in READ_VERB and not any(WRITE_VERB.search(w) for w in words[1:])
+  if "sql" in words and arguments is not None:
+    statements = [v for v in (arguments.values() if isinstance(arguments, dict) else [arguments]) if isinstance(v, str)]
+    return bool(statements) and all(
+        READ_SQL.search(q) and not WRITE_SQL.search(q) and ";" not in q.strip().rstrip(";") for q in statements)
+  if hint is False or any(w in ALSO_WRITES or WRITE_VERB.search(w) for w in words):
+    return False
+  return any(w in READ_VERB for w in words)
 
 
 def size_text(n: int) -> str:
@@ -149,17 +174,21 @@ def expected_names(instruction: str, baseline_names: set[str]) -> list[str]:
   container at the start are, almost always, the outputs. The list is only
   ever shown to the model as a question ("these do not exist"), never enforced.
   """
-  out: list[str] = []
+  best: dict[str, str] = {}
   for match in NAME_RE.finditer(instruction):
     name = match.group(1).strip("()")
     base = posixpath.basename(name).lower()
     if not base or "*" in name or len(base) > 120:
       continue
+    if re.match(r"(word|xl|ppt|docProps|_rels|customXml)/", name):
+      continue  # a part inside an Office file, named to explain the format: not a file to deliver
     if base in baseline_names or any(b.endswith(base) for b in baseline_names):
       continue
-    if base not in (posixpath.basename(n).lower() for n in out):
-      out.append(name)
-  return out[:40]
+    known = best.get(base)
+    # the request often names a file twice, once with its full path: that spelling says where it must be
+    if known is None or (name.startswith("/"), name.count("/")) > (known.startswith("/"), known.count("/")):
+      best[base] = name
+  return list(best.values())[:40]
 
 
 def survey_roots(workdir: str, instruction: str) -> list[str]:
@@ -447,7 +476,7 @@ class Run:
         "probe",
         {
             "roots": self.roots,
-            "excludes": ["/app/tools", KIT_DIR],
+            "excludes": HARNESS_DIRS + [KIT_DIR],
             "scratch_candidates": SCRATCH_CANDIDATES,
             "budget_sec": 100 if (self.total or 1e9) > 1200 else 20,
         },
@@ -532,12 +561,21 @@ class Run:
             f" e.g. `grep -ril 'term' {self.scratch}/corpus`. The mirror is for finding things: confirm"
             " load-bearing values in the original, and with view where layout or mark-up matters."
         )
-      flagged = [f for f in files if set(f.get("flags") or []) & {"SUPERSEDED", "CANCELLED", "DRAFT"}]
-      if flagged:
+      status = {"SUPERSEDED", "CANCELLED", "DRAFT"}
+      named = [f for f in files if set(f.get("flags") or []) & status]
+      worded = [f for f in files if f not in named and {x.rstrip("?") for x in f.get("flags") or []} & status]
+      if named:
         lines.append(
-            "Status markers were found in: "
-            + "; ".join(f"{posixpath.basename(f['p'])} {{{', '.join(f['flags'])}}}" for f in flagged[:30])
-            + ". A marker can also be a document describing what IT supersedes: read before deciding which governs."
+            "Status in the FILE NAME: "
+            + "; ".join(f"{posixpath.basename(f['p'])} {{{', '.join(x for x in f['flags'] if x in status)}}}"
+                        for f in named[:30])
+            + "."
+        )
+      if worded:
+        lines.append(
+            "Status words in the OPENING LINES (marked `?` above; they may describe that document or another one,"
+            " so read before deciding which governs): "
+            + "; ".join(posixpath.basename(f["p"]) for f in worded[:30]) + "."
         )
     if self.expected:
       lines.append(
@@ -570,7 +608,7 @@ class Run:
           "gate",
           {
               "roots": self.roots,
-              "excludes": ["/app/tools", KIT_DIR, self.scratch] + self.closed,
+              "excludes": HARNESS_DIRS + [KIT_DIR, self.scratch] + self.closed,
               "baseline": self.baseline,
               "links": self.links,
               "partial_since_ms": self.partial_since,
@@ -1022,7 +1060,8 @@ class Worker(engine.Agent):
     if self.cfg.lens:
       self.tools.append(TOOL_VIEW)
     self.tools += [TOOL_RECORD, TOOL_FINDING, TOOL_END]
-    readable = [n for n in self.mcp if reads_only(n)]
+    readable = [n for n, (_, spec) in self.mcp.items() if reads_only(n, spec)]
+    readable += [f"{n} (one read-only SELECT per call)" for n in self.mcp if "sql" in n.lower() and n not in readable]
     mcp_note = ""
     if readable:
       self.tools += engine.MCP_TOOLS
@@ -1363,9 +1402,9 @@ class Worker(engine.Agent):
         return prompts.OUTSIDE_REVIEW.format(scratch=scratch)
     if name == "mcp_call":
       tool = str(args.get("tool") or "")
-      if not reads_only(tool):
+      if not reads_only(tool, (self.mcp.get(tool) or (None, None))[1], args.get("arguments") or {}):
         return prompts.READ_ONLY_MCP.format(tool=tool)
-    elif name in self.mcp and not reads_only(name):
+    elif name in self.mcp and not reads_only(name, self.mcp[name][1], args):
       return prompts.READ_ONLY_MCP.format(tool=name)
     if not self.unlocked and self.locked:
       probe = ""

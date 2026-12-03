@@ -22,11 +22,43 @@ import lens  # noqa: E402  pylint: disable=wrong-import-position
 import prompts  # noqa: E402  pylint: disable=wrong-import-position
 
 
+def test_status_markers_tell_the_file_name_from_the_text(tmp_path):
+  root = tmp_path / "rec"
+  root.mkdir()
+  (root / "Basis_of_Design_Rev1_SUPERSEDED.md").write_text("Basis of Design (Rev. 1)\n")
+  (root / "UFC_3-220-01N_Foundation_2005_CANCELLED.txt").write_text("UFC 3-220-01N\n")
+  (root / "Basis_of_Design_Rev3.md").write_text("Basis of Design (Rev. 3)\nThis revision supersedes Rev. 1.\n")
+  (root / "Memo.md").write_text("MEMO\nDRAFT - not for construction\n")
+  site = run_kit("probe", {"roots": [str(root)], "scratch_candidates": [str(tmp_path / "scratch")]}, tmp_path)
+  flags = {pathlib.Path(f["p"]).name: set(f.get("flags") or []) for f in site["files"]}
+  assert "SUPERSEDED" in flags["Basis_of_Design_Rev1_SUPERSEDED.md"]
+  assert "CANCELLED" in flags["UFC_3-220-01N_Foundation_2005_CANCELLED.txt"]
+  # the current revision says what it supersedes: that must not mark IT
+  assert not {"SUPERSEDED", "SUPERSEDED?"} & flags["Basis_of_Design_Rev3.md"]
+  assert "DRAFT?" in flags["Memo.md"]
+
+
+def test_gate_says_when_a_deliverable_is_not_where_the_request_names_it(tmp_path):
+  root = tmp_path / "ws"
+  (root / "proj" / "output").mkdir(parents=True)
+  (root / "output").mkdir()
+  (root / "output" / "submission.zip").write_bytes(b"PK\x05\x06" + b"\0" * 18)  # written relative to the wrong folder
+  want = str(root / "proj" / "output" / "submission.zip")
+  gate = run_kit("gate", {"roots": [str(root)], "baseline": {}, "expected": [want]}, tmp_path)
+  assert gate["missing"] == [] and any("no file is at that location" in a for a in gate["advise"])
+  (root / "proj" / "output" / "submission.zip").write_bytes(b"PK\x05\x06" + b"\0" * 18)
+  gate = run_kit("gate", {"roots": [str(root)], "baseline": {}, "expected": [want]}, tmp_path)
+  assert not any("no file is at that location" in a for a in gate["advise"])
+  assert harness.expected_names("Write `output/submission.zip`. The path is `/w/proj/output/submission.zip`.", set()) == [
+      "/w/proj/output/submission.zip"]
+
+
 def test_expected_names_are_outputs_not_inputs():
   text = (
       "Read `task.md` first. Use Checklist_A.pdf through Checklist_F.pdf. Write `output/submission.zip` containing"
       " exactly: 1. **`foundation_geometry.json`** 2. `design_basis.md`. Save it as Memo_Item051_BlockC.docx."
   )
+  text += " A .docx is a zip with `word/document.xml` and `[Content_Types].xml` inside."
   names = harness.expected_names(text, {"task.md", "checklist_a.pdf", "checklist_f.pdf"})
   assert names == ["output/submission.zip", "foundation_geometry.json", "design_basis.md", "Memo_Item051_BlockC.docx"]
 
@@ -123,7 +155,7 @@ def test_gate_reads_files_like_a_loader(tmp_path):
   (root / "output" / "link.json").symlink_to(root / "input.txt")
   gate = run_kit("gate", {"roots": [str(root)], "baseline": baseline, "expected": ["geometry.json", "register.xlsx"]}, tmp_path)
   block, advise = "\n".join(gate["block"]), "\n".join(gate["advise"])
-  assert "submission.zip!pkg/schedule.xlsx: 1 of 1 formula cells have no stored result" in block
+  assert "submission.zip!pkg/schedule.xlsx: 1 of 1 formula cells have no stored result" in advise  # advice: may be wanted
   assert "basis.md: fenced ```json block 1 does not parse" in block
   assert "geometry.json: contains NaN/Infinity" in block
   assert "model.ifc: is cut off" in block
@@ -151,18 +183,31 @@ def test_probe_builds_a_searchable_register(tmp_path):
   files = {pathlib.Path(f["p"]).name: f for f in site["files"]}
   assert "grader.py" not in files  # grading material is never surveyed
   entry = files["Vol1.docx"]
-  assert {"SUPERSEDED", "CANCELLED"} <= set(entry["flags"]) and entry["title"].startswith("GEOTECHNICAL CRITERIA")
+  # the words are in the opening lines, not in the file name: passed on as questions
+  assert {"SUPERSEDED?", "CANCELLED?"} <= set(entry["flags"]) and entry["title"].startswith("GEOTECHNICAL CRITERIA")
   mirror = pathlib.Path(entry["mirror"]).read_text()
   assert "FS bearing | 3.0" in mirror
   assert (tmp_path / "scratch" / "corpus" / "INDEX.tsv").exists()
 
 
 def test_checker_may_call_only_tools_whose_name_says_they_read():
-  for name in ("get_case", "listDocuments", "search-mail", "tracker__find_work_packages", "read_sheet", "count_rows"):
+  # gateways prefix the application's name, so the verb is not the first word
+  for name in ("get_case", "listDocuments", "search-mail", "tracker__find_work_packages", "read_sheet", "count_rows",
+               "apps__mail_list_mails", "apps__tracker_mcp_get_me", "apps__sheets_v2_read_tab",
+               "apps__calendar_v2_check_availability"):
     assert harness.reads_only(name), name
   for name in ("createCase", "sendMessage", "create-case", "record_determination", "file_document", "notify_owner",
-               "publish_report", "issue_rfi", "resolve_case", "complete_task", "get_and_delete_draft", "close_case"):
+               "publish_report", "issue_rfi", "resolve_case", "complete_task", "get_and_delete_draft", "close_case",
+               "apps__mail_send_mail", "apps__docs_v2_find_and_replace", "apps__docs_v2_list_formatting",
+               "apps__sheets_v2_export_to_csv", "apps__code_run_shell", "apps__docs_v2_comments", "apps__mail_mail"):
     assert not harness.reads_only(name), name
+  assert harness.reads_only("anything", {"annotations": {"readOnlyHint": True}})
+  assert not harness.reads_only("get_x", {"annotations": {"readOnlyHint": False}})
+  sql = "apps__db_execute_sql"
+  assert not harness.reads_only(sql) and not harness.reads_only(sql, None, {})
+  assert harness.reads_only(sql, None, {"query": "SELECT id, status FROM cases WHERE id = 3;"})
+  assert not harness.reads_only(sql, None, {"query": "select 1; drop table cases"})
+  assert not harness.reads_only(sql, None, {"query": "UPDATE cases SET status = 'closed'"})
 
 
 def test_undecodable_names_are_made_sendable():
@@ -240,3 +285,22 @@ def test_lens_refuses_a_sheet_too_large_to_decode():
   Image.new("1", (9000, 6000), 1).save(buf, "TIFF", compression="group4")
   payload, mime, text = lens.render(buf.getvalue(), "A1.tif", 1, None, False)
   assert payload and mime in ("image/png", "image/jpeg") and "9000 x 6000" in text
+
+
+def test_roots_that_are_links_into_each_other_are_walked_once(tmp_path):
+  # as in the task images: /filesystem is a link to /app/files, and the working directory is inside it
+  app = tmp_path / "app"
+  (app / "files" / "proj" / "input").mkdir(parents=True)
+  (app / "files" / "proj" / "input" / "A-101.txt").write_text("sheet")
+  (app / "files" / "shared.txt").write_text("shared")
+  (tmp_path / "filesystem").symlink_to(app / "files")
+  roots = [str(app / "files" / "proj"), str(tmp_path / "filesystem"), str(app)]
+  site = run_kit("probe", {"roots": roots, "scratch_candidates": [str(tmp_path / "scratch")]}, tmp_path)
+  assert sorted(f["p"] for f in site["files"]) == [
+      str(app / "files" / "proj" / "input" / "A-101.txt"), str(tmp_path / "filesystem" / "shared.txt")]
+  baseline = {f["p"]: {"s": f["s"], "m": f["m"]} for f in site["files"]}
+  gate = run_kit("gate", {"roots": roots, "baseline": baseline, "links": site["links"], "expected": []}, tmp_path)
+  assert gate["files"] == [] and gate["deleted"] == []
+  (tmp_path / "filesystem" / "proj" / "out.txt").write_text("result")  # written through the link
+  gate = run_kit("gate", {"roots": roots, "baseline": baseline, "links": site["links"], "expected": ["out.txt"]}, tmp_path)
+  assert [f["p"] for f in gate["files"]] == [str(app / "files" / "proj" / "out.txt")] and gate["missing"] == []

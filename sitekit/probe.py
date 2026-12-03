@@ -50,8 +50,9 @@ TEXT_EXT = {
     ".ifc", ".dxf", ".svg", ".sql", ".sh", ".m", ".r",
 }
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
+# Status words. Passive forms only: "supersedes" is what a CURRENT document says about its predecessor.
 FLAGS = [
-    ("SUPERSEDED", r"supersed(ed|es)\b|replaced by|superseded by"),
+    ("SUPERSEDED", r"\bsuperseded\b|\breplaced by\b"),
     ("CANCELLED", r"\bcancel+ed\b|\bwithdrawn\b|\bvoid(ed)?\b|\bobsolete\b|\brescinded\b"),
     ("DRAFT", r"\bdraft\b|\bpreliminary\b|not for construction|for review only"),
     ("REVISION", r"\brev(ision)?\.?\s*[:#]?\s*([A-Z]\b|\d{1,2}\b)|\baddendum\b|\bamendment\b|\berrata\b"),
@@ -63,7 +64,7 @@ MODULES = [
 ]
 BINARIES = [
     "pdftotext", "pdftoppm", "pdfinfo", "soffice", "libreoffice", "pandoc", "tesseract", "unzip",
-    "zip", "git", "node", "gs", "convert", "qpdf", "jq", "curl", "rg",
+    "zip", "git", "node", "gs", "convert", "qpdf", "jq", "curl", "rg", "freecadcmd", "gmsh", "ogr2ogr",
 ]
 MAX_FILES = 20000
 MAX_MIRROR_CHARS = 3_000_000
@@ -272,8 +273,20 @@ def headline(text, limit=110):
 
 
 def flags_of(name, text):
-  probe = name + "\n" + text[:5000]
-  found = [flag for flag, pattern in FLAGS[:3] if re.search(pattern, probe, re.I)]
+  """Status markers: `X` when the file NAME carries it, `X?` when only the document's opening lines do.
+
+  The name states the file's own status. The opening lines usually do too (a stamp or a title block), but they
+  can also be speaking of another document, so that marker is passed on as a question.
+  """
+  label = re.sub(r"[_\-.]+", " ", name)
+  opening = text[:400]
+  found = []
+  for flag, pattern in FLAGS[:3]:
+    if re.search(pattern, label, re.I):
+      found.append(flag)
+    elif re.search(pattern, opening, re.I):
+      found.append(flag + "?")
+  probe = label + "\n" + text[:300]
   rev = re.search(FLAGS[3][1], probe, re.I)
   if rev:
     found.append(re.sub(r"\s+", " ", rev.group(0)).strip()[:14])
@@ -283,8 +296,10 @@ def flags_of(name, text):
 def walk(roots, excludes):
   """Regular files under the roots, plus the symbolic links and the off-limits folders that were passed over."""
   seen, files, links, closed = set(), [], [], []
+  walked = []  # real paths of the roots already covered: one root is often a link into another
   for root in roots:
-    if not os.path.isdir(root):
+    real = os.path.realpath(root)
+    if not os.path.isdir(root) or inside(real, walked):
       continue
     for base, dirs, names in os.walk(root, followlinks=False):
       keep = []
@@ -292,7 +307,8 @@ def walk(roots, excludes):
         full = os.path.join(base, d)
         if OFF_LIMITS.search(full):
           closed.append(full)  # grading material, if it is here at all, is not ours to read
-        elif d not in SKIP_DIRS and not any(full == e or full.startswith(e + "/") for e in excludes):
+        elif (d not in SKIP_DIRS and not any(full == e or full.startswith(e + "/") for e in excludes)
+              and not inside(os.path.realpath(full), walked)):
           keep.append(d)
       dirs[:] = keep
       for name in sorted(names):
@@ -312,7 +328,12 @@ def walk(roots, excludes):
         files.append({"p": path, "s": st.st_size, "m": int(st.st_mtime * 1000)})
         if len(files) >= MAX_FILES:
           return files, links[:5000], closed[:200], True
+    walked.append(real)
   return files, links[:5000], closed[:200], False
+
+
+def inside(path, parents):
+  return any(path == p or path.startswith(p.rstrip("/") + "/") for p in parents)
 
 
 class Slow(BaseException):
@@ -342,8 +363,6 @@ def main():
       continue
   excludes = [e.rstrip("/") for e in spec.get("excludes", [])] + ([scratch] if scratch else [])
   roots = [r.rstrip("/") or "/" for r in spec.get("roots", [])]
-  # a root inside another root adds nothing
-  roots = [r for r in roots if not any(r != o and (r + "/").startswith(o + "/") for o in roots)]
   roots = [r for r in roots if not OFF_LIMITS.search(r)]
   have = {b: bool(shutil.which(b)) for b in BINARIES}
   modules = {}

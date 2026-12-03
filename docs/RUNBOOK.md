@@ -19,7 +19,9 @@ set, about 30 GB of disk for images.
 
 1. Request access to the
    [dataset](https://huggingface.co/datasets/google/physical-engineerings-last-exam)
-   while signed in to Hugging Face, and create a read token.
+   while signed in to Hugging Face, and create a read token. Large files are
+   served from `us.aws.cdn.hf.co`; allow that host if you work behind an
+   allowlist.
 2. Install Harbor:
 
    ```bash
