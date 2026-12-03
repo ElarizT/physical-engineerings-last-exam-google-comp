@@ -1,0 +1,24 @@
+# Published results on the 29 public dev tasks, three runs per pair.
+# Source: https://ple-bench.com/leaderboard?set=dev (retrieved 2026-12-03). Reference points only; not produced by this repo.
+model,harness,score,cost_usd,minutes
+gemini-4-neon,hermes,0.599,13.01,61
+gemini-4-neon,codex,0.593,16.83,89
+gemini-4-neon,agy,0.591,8.84,44
+gemini-4-neon,claude-code,0.563,7.94,42
+gemini-4-neon,pi,0.563,8.78,52
+gemini-4-neon,opencode,0.539,7.18,40
+gemini-4-neon,openhands,0.515,15.40,74
+gemini-4-carbon,claude-code,0.553,17.71,121
+gemini-4-carbon,agy,0.538,5.10,45
+claude-opus-5-5,claude-code,0.551,17.30,63
+claude-opus-5-5,codex,0.549,30.38,110
+gemini-4-hydrogen,pi,0.502,3.82,42
+gemini-4-hydrogen,hermes,0.502,7.56,48
+gemini-4-hydrogen,opencode,0.501,3.64,32
+gemini-4-hydrogen,claude-code,0.492,3.99,29
+gemini-4-argon,claude-code,0.473,7.62,62
+gemini-4-argon,pi,0.471,5.29,70
+gemini-3.8-flash,claude-code,0.303,2.43,32
+gemini-3.8-flash,opencode,0.261,2.06,24
+glm-5.2,codex,0.260,14.14,121
+gpt-oss-120b,hermes,0.045,0.17,58

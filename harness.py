@@ -746,6 +746,7 @@ class Worker(engine.Agent):
     self.block_refusals = 0
     self.advice_refused = False
     self.text_stops = 0
+    self.ended = "error"  # how the run ended: accepted, unconfirmed, time, budget, silent, error
     self.spoken = ""  # the fullest answer the model gave without calling finish
     self.next_deliverable_check = self.cfg.deliverable_step
     self.said: set[str] = set()
@@ -1152,7 +1153,8 @@ class Worker(engine.Agent):
     if message:
       self.session.final_message = message
     gate = None
-    if self.cfg.gate:
+    left = self.session.time_left()
+    if self.cfg.gate and (left is None or left > 150):
       try:
         gate = await run.gate()
       except (taskbridge.TaskError, ValueError) as exc:
@@ -1175,10 +1177,12 @@ class Worker(engine.Agent):
       message = f"{message}\n\n{self.spoken}"
     self.done = run.transmittal(message, gate)
     self.session.final_message = self.done
+    self.ended = "accepted"
     return "accepted"
 
   async def close_without_call(self, message: str) -> str:
     """Ends a run whose model stopped answering, with what is on disk."""
+    self.ended = "silent"
     gate = None
     try:
       gate = await self.run_state.gate(quick=True)
@@ -1188,6 +1192,7 @@ class Worker(engine.Agent):
 
   async def wrap_up(self, why: str) -> str:
     """Asks for the final message without tools when time or budget is out."""
+    self.ended = "budget" if "budget" in why else "time"
     self.messages.append({"role": "user", "content": prompts.WRAP_UP.format(why=why)})
     left = self.session.time_left()
     reserve = 0 if left is None else left - max(5, taskbridge.time_share(left, 30))
@@ -1298,6 +1303,10 @@ async def solve(session: taskbridge.Session) -> str:
           "verified": sum(1 for i in run.ledger.items if i["status"] == "verified"),
       },
       "vision": origin.vision,
+      "delivered": sum(1 for f in (run.last_gate or {}).get("files") or [] if not f.get("scratchlike")),
+      "missing": len((run.last_gate or {}).get("missing") or []),
+      "expected": len(run.expected),
+      "ended": origin.ended,
   })
   await session.log("plumbline-stats " + json.dumps(run.stats))
   return final
