@@ -1,0 +1,4 @@
+# Needed only to run the tests (fixtures are built with python-docx and openpyxl).
+pytest
+python-docx
+openpyxl

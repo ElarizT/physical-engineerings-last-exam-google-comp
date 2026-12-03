@@ -155,7 +155,7 @@ docs/               RUNBOOK.md (how to produce results), WRITEUP.md (writeup dra
 ## Run it
 
 ```bash
-python -m pip install -r requirements.txt pytest
+python -m pip install -r requirements.txt -r tests/requirements.txt
 ```
 
 ```bash
