@@ -46,10 +46,10 @@ def free_port() -> int:
 class ModelStub:
   """Scripted OpenAI-compatible endpoint."""
 
-  def __init__(self, script: Callable[[dict[str, Any]], dict[str, Any]]):
+  def __init__(self, script: Callable[[dict[str, Any]], dict[str, Any]], host: str = "127.0.0.1", port: int = 0):
     self.script = script
     self.requests: list[dict[str, Any]] = []
-    self.port = free_port()
+    self.port = port or free_port()
     stub = self
 
     class Handler(BaseHTTPRequestHandler):
@@ -96,7 +96,7 @@ class ModelStub:
         self.wfile.flush()
         self.close_connection = True
 
-    self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+    self.server = ThreadingHTTPServer((host, self.port), Handler)
     threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
   def close(self):

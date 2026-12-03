@@ -87,13 +87,16 @@ def docx_text(path):
         out.append("[%s]" % part.split("/")[-1].replace(".xml", ""))
       xml = re.sub(r"<w:tab\b[^>]*/>", "\t", xml)
       xml = re.sub(r"<w:(br|cr)\b[^>]*/>", "\n", xml)
-      xml = re.sub(r"</w:tc>", " | ", xml)
-      xml = re.sub(r"</w:tr>", "\n", xml)
-      xml = re.sub(r"</w:p>", "\n", xml)
       # deleted runs of tracked changes are not part of the current text
       xml = re.sub(r"<w:del\b.*?</w:del>", "", xml, flags=re.S)
+      # a table row becomes one line, its cells joined by " | "
+      xml = re.sub(
+          r"<w:tc\b[^>]*>(.*?)</w:tc>",
+          lambda m: re.sub(r"</w:p>", " ", m.group(1)).rstrip() + " | ", xml, flags=re.S)
+      xml = re.sub(r"</w:tr>", "\n", xml)
+      xml = re.sub(r"</w:p>", "\n", xml)
       text = tag_strip(xml)
-      text = re.sub(r"\n( \| )+", "\n", text)
+      text = re.sub(r" *\| *\n", "\n", text)
       out.append(re.sub(r"\n{3,}", "\n\n", text).strip())
   return "\n".join(out)
 

@@ -149,7 +149,8 @@ PLAYBOOK_TRIGGERS = [
 ]
 
 TEXT_STOP = """[harness] You answered without calling a tool, which does not end the task. If every deliverable \
-is complete and verified on disk, call `finish` with your final message. Otherwise keep working."""
+is complete and verified on disk, call `finish` and put your complete final message in it (in full: the reviewers \
+read the finish message, not this conversation). Otherwise keep working."""
 
 EMPTY_TURN = "[harness] Continue the task. When it is complete, call `finish` with your final message."
 

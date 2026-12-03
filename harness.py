@@ -746,6 +746,7 @@ class Worker(engine.Agent):
     self.block_refusals = 0
     self.advice_refused = False
     self.text_stops = 0
+    self.spoken = ""  # the fullest answer the model gave without calling finish
     self.next_deliverable_check = self.cfg.deliverable_step
     self.said: set[str] = set()
     self.recent: list[str] = []
@@ -979,6 +980,8 @@ class Worker(engine.Agent):
           self.messages.append({"role": "user", "content": prompts.EMPTY_TURN})
           continue
         self.text_stops += 1
+        if len(text) > len(self.spoken):
+          self.spoken = text
         if self.text_stops == 1 and self.cfg.guards:
           self.messages.append({"role": "user", "content": prompts.TEXT_STOP})
           continue
@@ -1136,9 +1139,9 @@ class Worker(engine.Agent):
     text = f"{path}: {note}{described}"
     if not self.vision:
       return text + "\n(this model cannot receive pictures: work from the text layer, or OCR with bash)", []
-    part = [
-        {"type": "text", "text": f"[view] {path}, {described.splitlines()[0]}"},
+    part = [  # the caption comes last: Claude's cache mark goes on a text part
         {"type": "image_url", "image_url": {"url": lens.data_uri(payload, mime)}},
+        {"type": "text", "text": f"[view, picture above] {path}, {described.splitlines()[0]}"},
     ]
     return text + "\n(the picture follows)", part
 
@@ -1167,6 +1170,9 @@ class Worker(engine.Agent):
     findings = await run.review(self, message)
     if findings:
       return prompts.REVIEW_FEEDBACK.format(findings=findings)
+    if len(message) < 0.5 * len(self.spoken):
+      # it summarised properly in a plain answer, then handed in a one-liner
+      message = f"{message}\n\n{self.spoken}"
     self.done = run.transmittal(message, gate)
     self.session.final_message = self.done
     return "accepted"

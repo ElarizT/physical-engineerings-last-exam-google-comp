@@ -24,6 +24,8 @@ thought signatures, Claude signed thinking blocks), Claude cache marks, the
 Changes made for plumbline (everything else is unchanged):
   * `estimate_prompt_tokens` counts an inline image at a flat rate instead of
     the length of its base64 text;
+  * `marked` puts Claude's cache mark on the closing text part of a message
+    that carries pictures;
   * the MCP client announces itself as `plumbline`;
   * the script entry point at the bottom was removed (`serve.py` is the entry).
 
@@ -492,6 +494,20 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "text": content,
               "cache_control": {"type": "ephemeral"},
           }],
+      }
+    elif (
+        isinstance(content, list)
+        and content
+        and isinstance(content[-1], dict)
+        and content[-1].get("type") == "text"
+    ):
+      # a message of pictures and text (plumbline's view tool): mark its
+      # closing text part
+      out[i] = {
+          **m,
+          "content": content[:-1] + [
+              {**content[-1], "cache_control": {"type": "ephemeral"}}
+          ],
       }
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
