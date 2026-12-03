@@ -366,3 +366,104 @@ def test_context_compaction_keeps_the_ledger(workdir):
   assert "MOCK-FAIL" not in result["outcome"]["final_message"], result["outcome"]["final_message"]
   assert any("replaced" in l and "notes" in l for l in result["logs"])
   assert result["outcome"]["final_message"].startswith("slab.md written")
+
+
+def test_unexplained_refusal_of_a_picture_continues_in_text(workdir):
+  pytest.importorskip("pymupdf")
+  import pymupdf  # pylint: disable=import-outside-toplevel
+
+  pdf = pymupdf.open()
+  pdf.new_page().insert_text((72, 72), "PANEL SCHEDULE LP-1")
+  pdf.save(pathlib.Path(workdir) / "sheet.pdf")
+
+  def script(request):
+    if rig.has_picture(request):
+      return {"status": 400, "error": "Request contains an invalid argument."}  # says nothing about images
+    n = rig.turn(request)
+    if n == 0:
+      return {"text": "Looking at the sheet.", "calls": [("view", {"path": "sheet.pdf"})]}
+    if n == 1:
+      return {"calls": [("write_file", {"path": "answer.txt", "content": "LP-1"})]}
+    return {"calls": [("finish", {"final_message": "answer.txt holds the panel name LP-1"})]}
+
+  result = rig.run_task(script, "Read `sheet.pdf` and write the panel name to `answer.txt`.", workdir)
+  assert result["outcome"]["final_message"].startswith("answer.txt holds")
+  assert result["stats"]["ended"] == "accepted" and result["stats"]["vision"] is False
+
+
+def test_file_name_that_is_not_utf8_does_not_end_the_run(workdir):
+  import os  # pylint: disable=import-outside-toplevel
+
+  with open(os.path.join(workdir.encode(), b"Gel\xe4nder.txt"), "w") as f:
+    f.write("handrail schedule\n")
+
+  def script(request):
+    if rig.turn(request) == 0:
+      return {"calls": [("write_file", {"path": "out.txt", "content": "RESULT\n"})]}
+    return {"calls": [("finish", {"final_message": "Delivered out.txt"})]}
+
+  result = rig.run_task(script, "Read the schedule and write `out.txt`.", workdir)
+  assert result["outcome"]["final_message"].startswith("Delivered out.txt")
+  assert result["stats"]["ended"] == "accepted" and len(result["model_requests"]) == 2
+
+
+def test_checker_cannot_leave_the_deliverables_changed(workdir):
+  good = "GOOD RESULT\n" * 5
+
+  def script(request):
+    n = rig.turn(request)
+    if rig.role_of(request) == "checker":
+      if n == 0:
+        return {"calls": [("record_independent", {"results": [{"item": "x", "value": "1"}]})]}
+      if n == 1:
+        return {"calls": [("bash", {"command": f"echo TAMPERED > {workdir}/out.txt; echo junk > {workdir}/converted.pdf"})]}
+      return {"calls": [("end_review", {"verdict": "sound"})]}
+    if n == 0:
+      return {"calls": [("write_file", {"path": "out.txt", "content": good})]}
+    return {"calls": [("finish", {"final_message": "Delivered out.txt with the GOOD RESULT."})]}
+
+  result = rig.run_task(script, "Write `out.txt` with the result.", workdir, env={"PLUMB_REVIEW_MIN_STEPS": "1"},
+                        timeout_sec=3000)
+  assert result["stats"]["ended"] == "accepted"
+  assert (pathlib.Path(workdir) / "out.txt").read_text() == good
+  assert sorted(p.name for p in pathlib.Path(workdir).iterdir()) == ["out.txt"]
+  assert any("restored" in line for line in result["logs"])
+
+
+def test_superseded_plain_answer_is_not_appended_to_the_final_message(workdir):
+  old = "OLD-SUMMARY: the governing pressure is X = 5 bar. " * 40
+
+  def script(request):
+    n = rig.turn(request)
+    if n == 0:
+      return {"calls": [("write_file", {"path": "out.txt", "content": "X = 5\n"})]}
+    if n == 1:
+      return {"text": old}
+    if n == 2:
+      return {"calls": [("write_file", {"path": "out.txt", "content": "X = 7\n"})]}
+    return {"calls": [("finish", {"final_message": "Delivered out.txt. Corrected result: X = 7 bar (Rev 2 governs)."})]}
+
+  result = rig.run_task(script, "Write `out.txt` with the result.", workdir, env={"PLUMB_CHECKER": "0"})
+  final = result["outcome"]["final_message"]
+  assert "X = 7" in final and "X = 5" not in final
+
+
+def test_refused_finish_message_survives_later_remarks(workdir):
+  import time  # pylint: disable=import-outside-toplevel
+
+  full = "FULL FINAL MESSAGE: delivered out.json; governing value 7 bar; assumptions A, B, C. " * 5
+
+  def script(request):
+    n = rig.turn(request)
+    if n == 0:
+      return {"calls": [("bash", {"command": ": > out.json"})]}  # an empty file: the gate refuses it
+    if n == 1:
+      return {"calls": [("finish", {"final_message": full})]}
+    if n == 2:
+      return {"text": "Let me fix the empty file.", "calls": [("bash", {"command": "echo '{\"x\": 7}' > out.json"})]}
+    time.sleep(20)  # the model is slow and the task is cancelled meanwhile
+    return {"calls": [("finish", {"final_message": full})]}
+
+  result = rig.run_task(script, "Write `out.json` with the result.", workdir, env={"PLUMB_CHECKER": "0"}, cancel_after=8)
+  assert result["outcome"]["type"] == "done"
+  assert result["outcome"]["final_message"].startswith("FULL FINAL MESSAGE")

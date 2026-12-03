@@ -39,7 +39,7 @@ BAD_NUMBER = re.compile(r"(?<![A-Za-z])(nan|NaN|inf|-inf|Infinity)(?![A-Za-z])|#
 SCRATCH_NAME = re.compile(
     r"(^|/)(tmp|temp|scratch|work|wip|debug|backup)/|\.(log|bak|tmp|pyc|swp|orig)$|~\$|(^|/)\.~lock|(^|/)test_[^/]*\.py$",
     re.I)
-MAX_FILES = 20000
+MAX_FILES = 60000
 
 
 def tag_strip(xml):
@@ -103,7 +103,8 @@ def check_xlsx(report, where, data):
       if not body:
         continue
       cells += 1
-      has_value = re.search(r"<v>[^<]+</v>|<is>", body) is not None
+      has_value = (re.search(r"<v>[^<]+</v>|<is>", body) is not None
+                   or ('t="str"' in attrs and "<v" in body))  # a formula whose stored result is ""
       if "<f" in body:
         formulas += 1
         if not has_value:
@@ -148,13 +149,14 @@ def check_pdf(report, where, path, data):
 
 
 def check_json(report, where, data):
+  constants = []
   try:
     text = data.decode("utf-8")
-    obj = json.loads(text)
+    obj = json.loads(text, parse_constant=lambda name: constants.append(name))
   except Exception as exc:  # pylint: disable=broad-except
     report.b(where, "is not valid JSON (%s)" % str(exc)[:100])
     return ""
-  if re.search(r"(?<![\w\"])(NaN|Infinity|-Infinity)(?![\w\"])", text):
+  if constants:
     report.b(where, "contains NaN/Infinity, which strict JSON parsers reject")
   if obj in ({}, [], None, ""):
     report.a(where, "is empty JSON")
@@ -315,20 +317,22 @@ def check_bytes(report, where, path, data, expected, depth=0):
   return summary, members
 
 
-def walk(roots, excludes):
+def walk(roots, excludes, old_links):
+  """Files under the roots, in the survey's order. Folders the survey closed arrive in `excludes`."""
   out = {}
   for root in roots:
-    if not os.path.isdir(root):
+    if not os.path.isdir(root) or OFF_LIMITS.search(root):
       continue
     for base, dirs, names in os.walk(root, followlinks=False):
-      dirs[:] = [
+      dirs[:] = sorted(
           d for d in dirs
-          if d not in SKIP_DIRS and not OFF_LIMITS.search(os.path.join(base, d))
-          and not any(os.path.join(base, d) == e or os.path.join(base, d).startswith(e + "/") for e in excludes)]
-      for name in names:
+          if d not in SKIP_DIRS
+          and not any(os.path.join(base, d) == e or os.path.join(base, d).startswith(e + "/") for e in excludes))
+      for name in sorted(names):
         path = os.path.join(base, name)
         if os.path.islink(path):
-          out[path] = {"s": -1, "m": 0, "link": True}
+          if path not in old_links:  # a link that was part of the project is not this run's work
+            out[path] = {"s": -1, "m": 0, "link": True}
           continue
         if not os.path.isfile(path):
           continue
@@ -350,17 +354,20 @@ def main():
   expected = spec.get("expected") or []
   quick = bool(spec.get("quick"))
   roots = [r.rstrip("/") or "/" for r in spec.get("roots", [])]
-  now = walk(roots, excludes)
-  # extra roots a run may have created after the survey (declared output folders)
+  now = walk(roots, excludes, set(spec.get("links") or []))
+  # When the survey stopped at its file limit the baseline is incomplete: a file missing from it is then
+  # this run's work only if it was written after the survey began.
+  since = spec.get("partial_since_ms")
   report = Report()
   changed = []
   for path, st in sorted(now.items()):
     old = baseline.get(path)
     if old is None:
-      changed.append((path, "new"))
+      if since is None or st.get("link") or st["m"] >= since - 2000:
+        changed.append((path, "new"))
     elif old.get("s") != st["s"] or old.get("m") != st["m"]:
       changed.append((path, "changed"))
-  deleted = [p for p in baseline if p not in now]
+  deleted = [] if since is not None else [p for p in baseline if p not in now]
   zip_members = {}
   for path, how in changed:
     st = now[path]

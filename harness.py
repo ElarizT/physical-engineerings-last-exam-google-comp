@@ -50,6 +50,12 @@ NAME_RE = re.compile(
     r"yaml|yml|xml|pptx|html|geojson))(?![\w])",
     re.I,
 )
+OFF_LIMITS = re.compile(r"(^|/)(tests?|graders?|solutions?|oracle|reference_solution)(/|$)", re.I)
+# The checking engineer may call a project-system tool only when its name says it reads.
+READ_VERB = {
+    "get", "list", "search", "read", "find", "fetch", "query", "show", "count", "view", "describe", "lookup",
+    "check", "status", "info", "details", "export", "download", "browse", "summary", "summarize", "history", "open",
+}
 WRITE_VERB = re.compile(
     r"(^|_)(create|update|delete|remove|send|post|write|set|add|close|move|upload|reply|edit|patch|put|insert|"
     r"append|schedule|cancel|mark|assign|log|save|rename|copy|execute|run|exec|forward|draft|archive|restore|"
@@ -98,6 +104,36 @@ class Config:
     self.budget = number("PLUMB_BUDGET_UNITS", 0)
 
 
+def scrub(value: Any) -> Any:
+  """Makes every string safe to send as UTF-8.
+
+  A file name the container could not decode arrives with lone surrogates; the
+  model client cannot encode those, and one such name would end the run.
+  Bytes that are valid UTF-8 after all become the real characters again.
+  """
+  if isinstance(value, str):
+    try:
+      value.encode("utf-8")
+      return value
+    except UnicodeEncodeError:
+      try:
+        return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+      except UnicodeEncodeError:
+        return value.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
+  if isinstance(value, list):
+    return [scrub(v) for v in value]
+  if isinstance(value, dict):
+    return {scrub(k): scrub(v) for k, v in value.items()}
+  return value
+
+
+def reads_only(tool: str) -> bool:
+  """Whether an MCP tool's name says it only reads (`get_case`, `listDocuments`, `search-mail`)."""
+  name = tool.split("__", 1)[-1]
+  words = [w.lower() for w in re.findall(r"[A-Za-z][a-z]*|\d+", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name))]
+  return bool(words) and words[0] in READ_VERB and not any(WRITE_VERB.search(w) for w in words[1:])
+
+
 def size_text(n: int) -> str:
   if n < 1024:
     return f"{n} B"
@@ -134,8 +170,9 @@ def survey_roots(workdir: str, instruction: str) -> list[str]:
       roots.append(cand)
   for match in re.finditer(r"(?<![\w.])/(?:[\w.\-]+/)+", instruction):
     parts = [p for p in match.group(0).split("/") if p]
-    if parts and parts[0] not in SYSTEM_DIRS and "/" + parts[0] not in roots and parts[0] != "home":
-      roots.append("/" + parts[0])
+    root = "/" + parts[0] if parts else ""
+    if parts and parts[0] not in SYSTEM_DIRS and root not in roots and parts[0] != "home" and not OFF_LIMITS.search(root):
+      roots.append(root)
   return roots[:8]
 
 
@@ -325,6 +362,10 @@ class Run:
     self.started = time.monotonic()
     self.site: dict[str, Any] | None = None
     self.baseline: dict[str, dict[str, int]] = {}
+    self.links: list[str] = []  # symbolic links that were part of the project at the start
+    self.closed: list[str] = []  # folders the survey would not open (possible grading material)
+    self.partial_since: int | None = None  # set when the survey hit its file limit
+    self.findings_text = ""  # the independent check's report, kept for re-attaching after compaction
     self.roots = survey_roots(session.workdir, session.instruction)
     self.scratch = SCRATCH_CANDIDATES[0]
     self.expected: list[str] = []
@@ -393,7 +434,7 @@ class Run:
       return None
     finally:
       try:
-        await self.session.exec(f"rm -f {spec_path} {out_path}", 20)
+        await self.session.exec(f"rm -f {spec_path} {out_path} {out_path}.part", 20)
       except taskbridge.TaskError:
         pass
     return data if isinstance(data, dict) and data.get("ok") else None
@@ -415,10 +456,14 @@ class Run:
     if site is None:
       await self.sh(f"mkdir -p {self.scratch}", 20)
       return
+    self.baseline = {f["p"]: {"s": f["s"], "m": f["m"]} for f in site["files"]}
+    self.links = list(site.get("links") or [])
+    self.closed = list(site.get("off_limits") or [])
+    self.partial_since = site.get("clock_ms") if site.get("truncated") else None
+    site = scrub(site)
     self.site = site
     self.scratch = site.get("scratch") or self.scratch
-    self.baseline = {f["p"]: {"s": f["s"], "m": f["m"]} for f in site["files"]}
-    names = {posixpath.basename(p).lower() for p in self.baseline}
+    names = {posixpath.basename(scrub(p)).lower() for p in self.baseline}
     self.expected = expected_names(self.session.instruction, names)
     self.stats["stages"]["survey"] = {
         "sec": round(time.monotonic() - t0, 1),
@@ -525,8 +570,10 @@ class Run:
           "gate",
           {
               "roots": self.roots,
-              "excludes": ["/app/tools", KIT_DIR, self.scratch],
+              "excludes": ["/app/tools", KIT_DIR, self.scratch] + self.closed,
               "baseline": self.baseline,
+              "links": self.links,
+              "partial_since_ms": self.partial_since,
               "expected": self.expected,
               "quick": quick,
           },
@@ -536,6 +583,7 @@ class Run:
       await self.log(f"gate: {str(exc)[:200]}")
       return None
     if result is not None:
+      result = scrub(result)
       self.last_gate = result
       if self.deliverable_present(result):
         self.has_deliverable = True
@@ -629,6 +677,7 @@ class Run:
       return None
     self.reviewed = True
     t0, before = time.monotonic(), self.signature()
+    kept = await self.keep_copy()
     checker = Worker(self, "checker")
     spent = dict(self.usage)
     try:
@@ -648,18 +697,21 @@ class Run:
         "cached": self.usage["cached"] - spent["cached"],
     }
     await self.log(f"check: {len(checker.findings)} finding(s), verdict {checker.verdict}")
-    touched = ""
+    touched, restored = "", False
     try:
       await self.gate(quick=True)
       if before != self.signature():
+        restored = await self.put_back(kept, before)
+        await self.log("check: project files changed during the check; " + ("restored" if restored else "not restored"))
         touched = (
-            "\n\nNote: files in the project folders changed while the check ran. Re-verify your deliverables on"
-            " disk before relying on them."
+            "Note: files in the project folders changed while the check ran"
+            + (" and were put back as you left them." if restored else ".")
+            + " Confirm your deliverables on disk are the ones you intend before you finish."
         )
     except taskbridge.TaskError:
       pass
     if not checker.findings:
-      return None
+      return None if restored else (touched or None)
     order = {"critical": 0, "major": 1, "minor": 2}
     rows = []
     for n, f in enumerate(sorted(checker.findings, key=lambda f: order.get(f["severity"], 3)), 1):
@@ -679,7 +731,49 @@ class Run:
       )
     if checker.summary:
       rows.append(f"Reviewer's summary: {checker.summary[:1500]}")
-    return "\n".join(rows) + touched
+    if touched:
+      rows.append(touched)
+    self.findings_text = "\n".join(rows)
+    return self.findings_text
+
+  async def keep_copy(self) -> list[str] | None:
+    """Copies what the originator made to scratch before another conversation gets a shell."""
+    files = (self.last_gate or {}).get("files") or []
+    # names the container could not spell in UTF-8 cannot be addressed from here: leave those alone
+    paths = [f["p"] for f in files if not f.get("link") and "\ufffd" not in f["p"] and "\n" not in f["p"]]
+    if not paths or len(paths) > 400 or sum(max(0, f["s"]) for f in files) > 1_000_000_000:
+      return None
+    store = f"{self.scratch}/.origin"
+    script = f"set -e\nrm -rf {store}\nmkdir -p {store}\n" + "".join(
+        f"cp -a --parents -t {store} -- {shlex.quote(path)}\n" for path in paths)
+    try:
+      await self.session.write_file(f"{self.scratch}/.origin.sh", script)
+      result = await self.sh(f"sh {self.scratch}/.origin.sh", 120)
+    except (taskbridge.TaskError, ValueError):
+      return None
+    return paths if result.get("exit_code") == 0 else None
+
+  async def put_back(self, kept: list[str] | None, before: str) -> bool:
+    """Restores the originator's files after a check that changed them, and removes what the check added."""
+    if not kept:
+      return False
+    store = f"{self.scratch}/.origin"
+    was = {row[0] for row in json.loads(before)}
+    added = [
+        f["p"] for f in (self.last_gate or {}).get("files") or []
+        if f["p"] not in was and f["how"] == "new" and "\ufffd" not in f["p"] and "\n" not in f["p"]
+    ]
+    script = "".join(
+        f"mkdir -p -- {shlex.quote(posixpath.dirname(path))} && cp -a -- {shlex.quote(store + path)}"
+        f" {shlex.quote(path)}\n" for path in kept
+    ) + "".join(f"rm -f -- {shlex.quote(path)}\n" for path in added[:400])
+    try:
+      await self.session.write_file(f"{self.scratch}/.restore.sh", script)
+      await self.sh(f"sh {self.scratch}/.restore.sh", 120)
+      await self.gate(quick=True)
+    except (taskbridge.TaskError, ValueError):
+      return False
+    return self.signature() == before
 
   def signature(self) -> str:
     files = (self.last_gate or {}).get("files") or []
@@ -707,7 +801,7 @@ class Run:
     out = f"{self.scratch}/.view/{hashlib.sha1(f'{path}{page}{sig}'.encode()).hexdigest()[:12]}"
     if path.lower().endswith(".pdf"):
       command = (
-          f"mkdir -p {self.scratch}/.view && pdftoppm -f {page} -l {page} -r 150 -png -singlefile"
+          f"mkdir -p {self.scratch}/.view && pdftoppm -f {page} -l {page} -scale-to 4200 -jpeg -singlefile"
           f" {shlex.quote(path)} {out}"
       )
     else:
@@ -715,9 +809,10 @@ class Run:
           f"mkdir -p {self.scratch}/.view && {shlex.quote(self.python or 'python3')} -c "
           + shlex.quote(
               "import sys\nfrom PIL import Image\nImage.MAX_IMAGE_PIXELS=None\nim=Image.open(sys.argv[1])\n"
-              "im.thumbnail((6000,6000))\nim.convert('RGB').save(sys.argv[2])"
+              "im.draft('RGB',(4200,4200))\nim.thumbnail((4200,4200))\n"
+              "im.convert('RGB').save(sys.argv[2],'JPEG',quality=85)"
           )
-          + f" {shlex.quote(path)} {out}.png"
+          + f" {shlex.quote(path)} {out}.jpg"
       )
     result = await self.sh(command, 180)
     if result.get("exit_code") != 0:
@@ -725,8 +820,8 @@ class Run:
           f"{path} is {size_text(size)}, too large to fetch whole, and it could not be rasterised in the container"
           f" ({str(result.get('output'))[:200]}). Cut out the part you need with bash, then view that file."
       )
-    data = await self.session.read_file(out + ".png")
-    return data, out + ".png", 1, (
+    data = await self.session.read_file(out + ".jpg")
+    return data, out + ".jpg", 1, (
         f"(a {size_text(size)} file: page {page} was rasterised in the container at reduced resolution; give"
         " `region` as fractions)\n"
     )
@@ -747,7 +842,9 @@ class Worker(engine.Agent):
     self.advice_refused = False
     self.text_stops = 0
     self.ended = "error"  # how the run ended: accepted, unconfirmed, time, budget, silent, error
-    self.spoken = ""  # the fullest answer the model gave without calling finish
+    self.spoken = ""  # the answer the model gave in plain text just before handing in
+    self.handed = ""  # the last message given to `finish`: later remarks must not replace it
+    self.clean_upto = 0  # messages before this index are known to encode as UTF-8
     self.next_deliverable_check = self.cfg.deliverable_step
     self.said: set[str] = set()
     self.recent: list[str] = []
@@ -787,6 +884,17 @@ class Worker(engine.Agent):
       if left is not None:
         phase_left = max(30.0, self.phase_deadline + 150 - time.monotonic())
         reserve = max(self.finish_margin, left - phase_left)
+    if self.handed:
+      head = None  # a reply cut off in mid-stream must not replace the message already handed in
+    for message in self.messages[self.clean_upto:]:
+      content = message.get("content")
+      if isinstance(content, str):
+        message["content"] = scrub(content)
+      elif isinstance(content, list):
+        for part in content:
+          if isinstance(part, dict) and isinstance(part.get("text"), str):
+            part["text"] = scrub(part["text"])
+    self.clean_upto = len(self.messages)
     return await super().complete(tool_choice, reserve, head)
 
   async def remedy(self, error: str) -> bool:
@@ -798,10 +906,14 @@ class Worker(engine.Agent):
       self.vision = False
       await self.run_state.log("the model endpoint refused images: continuing with text only")
       return True
+    if self.strip_images(keep=0):
+      # an unexplained 400 with pictures in the conversation: the pictures are the likeliest cause
+      self.vision = False
+      await self.run_state.log("a request with pictures was refused: continuing with text only")
+      return True
     if not self.last_resort:
       # an unexplained 400: retry once on a compacted conversation before giving up
       self.last_resort = True
-      self.strip_images(keep=0)
       return bool(await self.compact(force=True))
     return False
 
@@ -824,7 +936,17 @@ class Worker(engine.Agent):
   async def compact(self, force: bool = False) -> bool:
     stripped = self.strip_images(keep=2)
     before = self.messages
-    changed = await super().compact(force)
+    held = self.hold_findings()
+    try:
+      changed = await super().compact(force)
+    except openai.OpenAIError as exc:  # e.g. the notes request itself was refused
+      await self.run_state.log(f"context: compaction failed ({str(exc)[:200]})")
+      changed = False
+    if any(message["content"] != content for message, content in held):
+      for message, content in held:
+        message["content"] = content
+      self.prompt_tokens = self.estimate_prompt_tokens()
+    self.clean_upto = 0
     if self.messages is not before and len(self.messages) > 2:
       # the turns were replaced by notes: add what the harness itself knows
       state = []
@@ -837,10 +959,21 @@ class Worker(engine.Agent):
             "[harness] Files this run had created or changed at the last inspection: "
             + ", ".join(f["p"] for f in files[:40])
         )
+      report = self.run_state.findings_text
+      if report and self.role == "originator" and not any(report[:200] in str(m.get("content")) for m in self.messages):
+        state.append("[harness] The independent check's report, in full:\n" + report)
       if state and isinstance(self.messages[2].get("content"), str):
         self.messages[2]["content"] += "\n\n" + "\n\n".join(state)
         self.prompt_tokens = self.estimate_prompt_tokens()
     return bool(changed or stripped)
+
+  def hold_findings(self) -> list[tuple[dict[str, Any], str]]:
+    """Tool results that must survive the cut of old results: the gate's and the check's reports."""
+    marks = (prompts.GATE_REFUSED[:24], prompts.REVIEW_FEEDBACK[:18])
+    return [
+        (m, m["content"]) for m in self.messages
+        if m["role"] == "tool" and isinstance(m.get("content"), str) and m["content"].startswith(marks)
+    ][-3:]
 
   # ---- conversation set-up
 
@@ -889,7 +1022,7 @@ class Worker(engine.Agent):
     if self.cfg.lens:
       self.tools.append(TOOL_VIEW)
     self.tools += [TOOL_RECORD, TOOL_FINDING, TOOL_END]
-    readable = [n for n in self.mcp if not WRITE_VERB.search(n.split("__", 1)[-1])]
+    readable = [n for n in self.mcp if reads_only(n)]
     mcp_note = ""
     if readable:
       self.tools += engine.MCP_TOOLS
@@ -939,21 +1072,28 @@ class Worker(engine.Agent):
         return await self.wrap_up("Time is almost up, and the model is not answering.") if origin else ""
       except engine.CutOff:
         return await self.wrap_up("Time is almost up.") if origin else ""
-      except openai.APIStatusError as exc:
-        transient = exc.status_code in (408, 409, 429) or exc.status_code >= 500
-        if not transient or not await self.sit_out(exc):
+      except (openai.APIStatusError, engine.StreamBadRequest) as exc:
+        status = getattr(exc, "status_code", 400)
+        if (status in (408, 409, 429) or status >= 500) and await self.sit_out(exc):
+          continue
+        if not origin:
           raise
-        continue
+        # refused for good (or an outage outlasted the waiting): end with what is on disk
+        await self.run_state.log(f"the model endpoint gave up on the conversation: {str(exc)[:300]}")
+        return await self.close_without_call(self.handed or self.session.final_message, ended="error")
       except (openai.APIError, engine.StreamCut) as exc:
-        if isinstance(exc, engine.StreamBadRequest) or not await self.sit_out(exc):
-          raise
+        if not await self.sit_out(exc):
+          if not origin:
+            raise
+          await self.run_state.log(f"the model endpoint is unreachable: {str(exc)[:300]}")
+          return await self.close_without_call(self.handed or self.session.final_message, ended="error")
         continue
       self.outages = 0
       arguments = [engine.parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
       text = engine.visible(head + reply.text)
-      if text and origin:
+      if text and origin and not self.handed:
         self.session.final_message = text
       if not reply.calls:
         if engine.visible(reply.text) and reply.finish == "length":
@@ -981,8 +1121,7 @@ class Worker(engine.Agent):
           self.messages.append({"role": "user", "content": prompts.EMPTY_TURN})
           continue
         self.text_stops += 1
-        if len(text) > len(self.spoken):
-          self.spoken = text
+        self.spoken = text if self.text_stops == 1 or len(text) > len(self.spoken) else self.spoken
         if self.text_stops == 1 and self.cfg.guards:
           self.messages.append({"role": "user", "content": prompts.TEXT_STOP})
           continue
@@ -1006,6 +1145,8 @@ class Worker(engine.Agent):
         self.note_repeat(call["name"], args, result)
       self.steps += 1
       self.text_stops = 0
+      if not any(call["name"] == "finish" for call in reply.calls.values()):
+        self.spoken = ""  # work went on after that answer: it is no longer the summary of the final state
       footer = []
       left = self.session.time_left()
       if left is not None:
@@ -1149,9 +1290,9 @@ class Worker(engine.Agent):
   async def hand_in(self, message: str) -> str:
     """The originator asks to finish: gate, then independent check, then accept."""
     run = self.run_state
-    message = message.strip() or self.session.final_message
+    message = message.strip() or self.handed or self.session.final_message
     if message:
-      self.session.final_message = message
+      self.session.final_message = self.handed = message
     gate = None
     left = self.session.time_left()
     if self.cfg.gate and (left is None or left > 150):
@@ -1180,9 +1321,9 @@ class Worker(engine.Agent):
     self.ended = "accepted"
     return "accepted"
 
-  async def close_without_call(self, message: str) -> str:
+  async def close_without_call(self, message: str, ended: str = "silent") -> str:
     """Ends a run whose model stopped answering, with what is on disk."""
-    self.ended = "silent"
+    self.ended = ended
     gate = None
     try:
       gate = await self.run_state.gate(quick=True)
@@ -1200,7 +1341,7 @@ class Worker(engine.Agent):
       text = engine.visible((await self.complete(tool_choice="none", reserve=reserve, head="")).text)
     except (engine.CutOff, openai.OpenAIError, engine.OutOfTime):
       text = ""
-    text = text or self.session.final_message
+    text = text or self.handed or self.session.final_message
     self.session.final_message = text
     left = self.session.time_left()
     if left is None or left > 45:
@@ -1222,9 +1363,9 @@ class Worker(engine.Agent):
         return prompts.OUTSIDE_REVIEW.format(scratch=scratch)
     if name == "mcp_call":
       tool = str(args.get("tool") or "")
-      if WRITE_VERB.search(tool.split("__", 1)[-1]):
+      if not reads_only(tool):
         return prompts.READ_ONLY_MCP.format(tool=tool)
-    elif name in self.mcp and WRITE_VERB.search(name.split("__", 1)[-1]):
+    elif name in self.mcp and not reads_only(name):
       return prompts.READ_ONLY_MCP.format(tool=name)
     if not self.unlocked and self.locked:
       probe = ""

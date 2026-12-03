@@ -155,3 +155,88 @@ def test_probe_builds_a_searchable_register(tmp_path):
   mirror = pathlib.Path(entry["mirror"]).read_text()
   assert "FS bearing | 3.0" in mirror
   assert (tmp_path / "scratch" / "corpus" / "INDEX.tsv").exists()
+
+
+def test_checker_may_call_only_tools_whose_name_says_they_read():
+  for name in ("get_case", "listDocuments", "search-mail", "tracker__find_work_packages", "read_sheet", "count_rows"):
+    assert harness.reads_only(name), name
+  for name in ("createCase", "sendMessage", "create-case", "record_determination", "file_document", "notify_owner",
+               "publish_report", "issue_rfi", "resolve_case", "complete_task", "get_and_delete_draft", "close_case"):
+    assert not harness.reads_only(name), name
+
+
+def test_undecodable_names_are_made_sendable():
+  odd = "Gel\udce4nder.txt"  # a Latin-1 byte the container could not decode
+  assert harness.scrub("Gel\udcc3\udca4nder.txt") == "Geländer.txt"  # UTF-8 bytes read under the C locale
+  cleaned = harness.scrub({"files": [{"p": odd}], odd: 1})
+  json.dumps(cleaned).encode("utf-8")
+  cleaned["files"][0]["p"].encode("utf-8")
+  assert harness.scrub("plain") == "plain" and harness.scrub(7) == 7
+
+
+def test_grading_folders_named_in_the_task_are_not_surveyed(tmp_path):
+  roots = harness.survey_roots("/app", "Your work is checked by /tests/test_outputs.py; inputs are in /data/in/.")
+  assert roots == ["/app", "/filesystem", "/data"]
+  (tmp_path / "tests").mkdir()
+  (tmp_path / "tests" / "expected.md").write_text("REFERENCE ANSWER\n")
+  (tmp_path / "proj" / "solution").mkdir(parents=True)
+  (tmp_path / "proj" / "solution" / "key.txt").write_text("x")
+  (tmp_path / "proj" / "in.txt").write_text("given")
+  site = run_kit("probe", {"roots": [str(tmp_path / "tests"), str(tmp_path / "proj")],
+                           "scratch_candidates": [str(tmp_path / "scratch")]}, tmp_path)
+  assert [pathlib.Path(f["p"]).name for f in site["files"]] == ["in.txt"]
+  assert site["off_limits"] == [str(tmp_path / "proj" / "solution")]
+
+
+def test_gate_does_not_blame_the_run_for_what_was_there(tmp_path):
+  root = tmp_path / "proj"
+  (root / "docs").mkdir(parents=True)
+  (root / "docs" / "spec_rev3.txt").write_text("spec")
+  (root / "docs" / "spec_latest.txt").symlink_to(root / "docs" / "spec_rev3.txt")
+  site = run_kit("probe", {"roots": [str(root)], "scratch_candidates": [str(tmp_path / "scratch")]}, tmp_path)
+  assert site["links"] == [str(root / "docs" / "spec_latest.txt")]
+  baseline = {f["p"]: {"s": f["s"], "m": f["m"]} for f in site["files"]}
+  (root / "out.json").write_text('{"note": "margin is Infinity for the unloaded case, NaN never"}')
+  with zipfile.ZipFile(root / "calc.xlsx", "w") as z:  # as Excel stores a formula whose result is ""
+    z.writestr("[Content_Types].xml", "<Types/>")
+    z.writestr("xl/workbook.xml", "<workbook/>")
+    z.writestr("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1"><v>2</v></c>'
+               '<c r="B1" t="str"><f>IF(A1&gt;5,"big","")</f><v></v></c></row></sheetData></worksheet>')
+  gate = run_kit("gate", {"roots": [str(root)], "baseline": baseline, "links": site["links"], "expected": []}, tmp_path)
+  assert gate["block"] == []
+  assert sorted(pathlib.Path(f["p"]).name for f in gate["files"]) == ["calc.xlsx", "out.json"]
+  # a survey that stopped at its file limit: only files written after it began are this run's
+  (root / "old_input.dat").write_text("was always here")
+  future = site["clock_ms"] + 3_600_000
+  gate = run_kit("gate", {"roots": [str(root)], "baseline": {}, "links": site["links"], "expected": [],
+                          "partial_since_ms": future}, tmp_path)
+  assert gate["files"] == [] and gate["deleted"] == []
+
+
+def test_text_mirror_keeps_text_around_tracked_deletions(tmp_path):
+  root = tmp_path / "rec"
+  root.mkdir()
+  body = (
+      '<w:document><w:body>'
+      '<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="a"/></w:rPr></w:pPr><w:r><w:t>FIRST design pressure 16 bar.</w:t></w:r></w:p>'
+      '<w:p><w:r><w:t>SECOND governs.</w:t></w:r><w:del w:id="2"><w:r><w:delText>OLD 10 bar</w:delText></w:r></w:del></w:p>'
+      '<w:p><w:r><w:t>THIRD.</w:t></w:r></w:p></w:body></w:document>')
+  with zipfile.ZipFile(root / "tracked.docx", "w") as z:
+    z.writestr("word/document.xml", body)
+  site = run_kit("probe", {"roots": [str(root)], "scratch_candidates": [str(tmp_path / "scratch")]}, tmp_path)
+  mirror = pathlib.Path(site["files"][0]["mirror"]).read_text()
+  assert "FIRST design pressure 16 bar." in mirror and "SECOND governs." in mirror and "THIRD." in mirror
+  assert "OLD 10 bar" not in mirror
+
+
+def test_lens_refuses_a_sheet_too_large_to_decode():
+  pytest.importorskip("PIL")
+  from PIL import Image  # pylint: disable=import-outside-toplevel
+  buf = io.BytesIO()
+  Image.new("1", (20000, 13000), 1).save(buf, "TIFF", compression="group4")
+  with pytest.raises(lens.LensError, match="too large to open here"):
+    lens.render(buf.getvalue(), "A0.tif", 1, None, False)
+  buf = io.BytesIO()
+  Image.new("1", (9000, 6000), 1).save(buf, "TIFF", compression="group4")
+  payload, mime, text = lens.render(buf.getvalue(), "A1.tif", 1, None, False)
+  assert payload and mime in ("image/png", "image/jpeg") and "9000 x 6000" in text

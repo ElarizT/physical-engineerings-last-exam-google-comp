@@ -144,7 +144,7 @@ PLAYBOOK_TRIGGERS = [
     ("register", r"\bregister\b|requirement[s]? (you )?(applied|used)|constraint register"),
     ("optimise", r"as little as possible|minimi[sz]e|optimi[sz]|cheapest|least[- ]cost|lowest (cost|price)|as short as|economical"),
     ("ifc", r"\bifc\d?\b|\bbim\b|revit"),
-    ("script", r"\boutput/\w+\.py\b|solution\.py|built by a script|deliver(ed)? as a (python )?script"),
+    ("script", r"\boutput/\w+\.py\b|built by a script|deliver(ed)? as a (python )?script"),
     ("pdf", r"(save|issue|deliver|export|return|provide)[^.\n]{0,80}\.pdf\b|as a pdf"),
 ]
 

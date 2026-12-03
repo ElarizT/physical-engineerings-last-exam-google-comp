@@ -85,8 +85,10 @@ unreadable files, once for advisories), so the gate can never trap a run.
 
 **4. Independent check** (`harness.py: Run.review`). A second conversation with
 the same model, started from nothing but the task and the survey. It is
-read-only (writes are confined to its own scratch folder, mutating MCP calls
-are refused) and it is *blind first*: the deliverables are locked until it has
+read-only: file writes are confined to its own scratch folder, it may call a
+project-system tool only when the tool's name says it reads, and the harness
+keeps a copy of the originator's files and puts them back if the check changed
+anything. It is *blind first*: the deliverables are locked until it has
 recorded its own values for the results it considers decisive. Only then may it
 open the files, compare, and report findings with evidence and a severity. The
 check runs once, is skipped for tasks finished in under 15 steps or with less
@@ -147,7 +149,7 @@ engine.py           model loop, tools, compaction (adapted from the kit's custom
 taskbridge.py       protocol v1 client (the kit's, unchanged)
 lens.py             page and region rendering for `view`
 sitekit/            scripts pushed into the task container: probe.py (survey), gate.py (gate)
-tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 20 tests
+tests/              local protocol-v1 evaluator, scripted model and MCP stubs, 31 tests
 analysis/           run collection, the writeup's figures, ablation variants
 docs/               RUNBOOK.md (how to produce results), WRITEUP.md (writeup draft), figures/
 ```
@@ -172,7 +174,8 @@ follow [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
   only by generic signals in the instruction and the container (a `.docx` is
   asked for, an MCP server is attached), and all of them are in `prompts.py`.
 - It does not read graders, reference solutions or its own `artifacts/`. The
-  survey skips folders named `tests`, `graders`, `solutions` or `oracle`.
+  survey skips folders named `tests`, `graders`, `solutions` or `oracle`, also
+  when the task text names one.
 - It calls only the declared model endpoint: no search, no provider-hosted
   tools, no other host.
 - It keeps nothing between tasks. Scratch files live in the task container; the

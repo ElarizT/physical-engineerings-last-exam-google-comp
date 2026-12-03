@@ -22,7 +22,7 @@ from typing import Any
 
 MAX_SIDE = int(os.environ.get("PLUMB_VIEW_PX", "1568"))
 MAX_BYTES = 1_400_000  # above this a PNG is re-encoded as JPEG
-MAX_SOURCE_PIXELS = 300_000_000
+MAX_SOURCE_PIXELS = 250_000_000
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
 
 
@@ -118,7 +118,7 @@ def render(
   """
   from PIL import Image  # pylint: disable=import-outside-toplevel
 
-  Image.MAX_IMAGE_PIXELS = MAX_SOURCE_PIXELS
+  Image.MAX_IMAGE_PIXELS = None  # the size is checked below, before anything is decoded
   ext = os.path.splitext(name)[1].lower()
   page = max(1, int(page or 1))
   if ext == ".pdf" or data[:5] == b"%PDF-":
@@ -160,20 +160,40 @@ def render(
       if frames > 1:
         source.seek(page - 1)
       width, height = source.size
+      if width * height > MAX_SOURCE_PIXELS:
+        raise LensError(
+            f"the image is {width} x {height} px, too large to open here; with bash, save a reduced copy or cut out"
+            " the part you need (PIL or ImageMagick in the container), then view that file"
+        )
       x0, y0, x1, y1 = _region(region, width, height)
-      image = source.crop((int(x0), int(y0), int(round(x1)), int(round(y1))))
+      box = (int(x0), int(y0), int(round(x1)), int(round(y1)))
+      span = max(box[2] - box[0], box[3] - box[1], 1)
+      # shrink to fit; enlarge small crops (up to 3x) so fine print is legible
+      scale = min(MAX_SIDE / span, 3.0) if span < MAX_SIDE else MAX_SIDE / span
+      if abs(scale - 1.0) <= 0.02:
+        scale = 1.0
+      target = (max(1, round((box[2] - box[0]) * scale)), max(1, round((box[3] - box[1]) * scale)))
+      if box == (0, 0, width, height):
+        if source.format == "JPEG":
+          source.draft("RGB", target)  # the decoder scales down while reading: no full-size bitmap
+        image = source
+      else:
+        image = source.crop(box)
+      # Keep large sheets at one byte per pixel until they are small: a bilevel A0 scan is a few kB on disk
+      # and gigabytes as RGB.
+      if image.mode in ("1", "I;16", "I", "F", "LA"):
+        image = image.convert("L")
+      elif image.mode not in ("RGB", "L"):
+        if image.width * image.height > 40_000_000:
+          near = 2 * MAX_SIDE / max(image.size)
+          image = image.resize((max(1, round(image.width * near)), max(1, round(image.height * near))), Image.NEAREST)
+        image = image.convert("RGB")
     except LensError:
       raise
     except Exception as exc:  # pylint: disable=broad-except
       raise LensError(f"cannot open as an image: {exc}") from None
-    if image.mode not in ("RGB", "L"):
-      image = image.convert("RGB")
-    long_side = max(image.size)
-    # shrink to fit; enlarge small crops (up to 3x) so fine print is legible
-    scale = min(MAX_SIDE / long_side, 3.0) if long_side < MAX_SIDE else MAX_SIDE / long_side
-    if abs(scale - 1.0) > 0.02:
-      image = image.resize(
-          (max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.LANCZOS)
+    if image.size != target:
+      image = image.resize(target, Image.LANCZOS)
     described = (
         f"image {width} x {height} px{f', frame {page} of {frames}' if frames > 1 else ''}; showing"
         f" [{x0:.0f}, {y0:.0f}, {x1:.0f}, {y1:.0f}] px at {scale:.2f} image px per source px"

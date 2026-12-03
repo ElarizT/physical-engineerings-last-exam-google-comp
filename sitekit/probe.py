@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -88,7 +89,8 @@ def docx_text(path):
       xml = re.sub(r"<w:tab\b[^>]*/>", "\t", xml)
       xml = re.sub(r"<w:(br|cr)\b[^>]*/>", "\n", xml)
       # deleted runs of tracked changes are not part of the current text
-      xml = re.sub(r"<w:del\b.*?</w:del>", "", xml, flags=re.S)
+      xml = re.sub(r"<w:del\b[^>]*/>", "", xml)
+      xml = re.sub(r"<w:del\b[^>]*>.*?</w:del>", "", xml, flags=re.S)
       # a table row becomes one line, its cells joined by " | "
       xml = re.sub(
           r"<w:tc\b[^>]*>(.*?)</w:tc>",
@@ -123,7 +125,11 @@ def xlsx_text(path):
   wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
   for ws in wb.worksheets:
     state = "" if ws.sheet_state == "visible" else " [%s]" % ws.sheet_state
-    out.append("## sheet %r%s dims=%s" % (ws.title, state, ws.calculate_dimension() if hasattr(ws, "calculate_dimension") else "?"))
+    try:
+      dims = ws.calculate_dimension()
+    except Exception:  # pylint: disable=broad-except
+      dims = "?"  # a sheet written by a streaming writer has no stored dimension
+    out.append("## sheet %r%s dims=%s" % (ws.title, state, dims))
     for row in ws.iter_rows(max_row=4000, max_col=80):
       cells = []
       for c in row:
@@ -275,18 +281,28 @@ def flags_of(name, text):
 
 
 def walk(roots, excludes):
-  seen, files, truncated = set(), [], False
+  """Regular files under the roots, plus the symbolic links and the off-limits folders that were passed over."""
+  seen, files, links, closed = set(), [], [], []
   for root in roots:
     if not os.path.isdir(root):
       continue
     for base, dirs, names in os.walk(root, followlinks=False):
-      dirs[:] = sorted(
-          d for d in dirs
-          if d not in SKIP_DIRS and not OFF_LIMITS.search(os.path.join(base, d))
-          and not any(os.path.join(base, d) == e or os.path.join(base, d).startswith(e + "/") for e in excludes))
+      keep = []
+      for d in sorted(dirs):
+        full = os.path.join(base, d)
+        if OFF_LIMITS.search(full):
+          closed.append(full)  # grading material, if it is here at all, is not ours to read
+        elif d not in SKIP_DIRS and not any(full == e or full.startswith(e + "/") for e in excludes):
+          keep.append(d)
+      dirs[:] = keep
       for name in sorted(names):
         path = os.path.join(base, name)
-        if path in seen or os.path.islink(path) or not os.path.isfile(path):
+        if path in seen:
+          continue
+        if os.path.islink(path):
+          links.append(path)
+          continue
+        if not os.path.isfile(path):
           continue
         seen.add(path)
         try:
@@ -295,8 +311,16 @@ def walk(roots, excludes):
           continue
         files.append({"p": path, "s": st.st_size, "m": int(st.st_mtime * 1000)})
         if len(files) >= MAX_FILES:
-          return files, True
-  return files, truncated
+          return files, links[:5000], closed[:200], True
+  return files, links[:5000], closed[:200], False
+
+
+class Slow(BaseException):
+  """One document took too long to read (raised from SIGALRM; not an Exception, so no extractor swallows it)."""
+
+
+def on_alarm(signum, frame):  # pylint: disable=unused-argument
+  raise Slow()
 
 
 def main():
@@ -320,6 +344,7 @@ def main():
   roots = [r.rstrip("/") or "/" for r in spec.get("roots", [])]
   # a root inside another root adds nothing
   roots = [r for r in roots if not any(r != o and (r + "/").startswith(o + "/") for o in roots)]
+  roots = [r for r in roots if not OFF_LIMITS.search(r)]
   have = {b: bool(shutil.which(b)) for b in BINARIES}
   modules = {}
   for mod in MODULES:
@@ -328,12 +353,49 @@ def main():
       modules[mod] = True
     except Exception:  # pylint: disable=broad-except
       modules[mod] = False
-  files, truncated = walk(roots, excludes)
+  files, links, closed, truncated = walk(roots, excludes)
   mirrored_chars, skipped_for_time = 0, 0
+  per_document = 45 if budget >= 60 else 12
+  try:
+    signal.signal(signal.SIGALRM, on_alarm)
+    alarm = signal.alarm
+  except (AttributeError, ValueError):  # no SIGALRM here: rely on the budget between documents
+    alarm = lambda seconds: None  # pylint: disable=unnecessary-lambda-assignment
+
+  def emit(partial):
+    """Writes the result. Called before the slow part and at intervals, so a survey cut short still counts."""
+    result = {
+        "ok": True,
+        "partial": partial,
+        "scratch": scratch,
+        "python": "%d.%d.%d" % sys.version_info[:3],
+        "modules": modules,
+        "binaries": have,
+        "roots": roots,
+        "common": common,
+        "files": files,
+        "links": links,
+        "off_limits": closed,
+        "truncated": truncated,
+        "skipped_for_time": skipped_for_time,
+        "elapsed": round(time.time() - started, 1),
+        "clock_ms": int(started * 1000),
+        "user": os.environ.get("USER") or str(os.getuid()),
+    }
+    with open(spec["out"] + ".part", "w") as fh:
+      json.dump(result, fh)
+    os.replace(spec["out"] + ".part", spec["out"])
+    return result
+
   common = os.path.commonpath([f["p"] for f in files]) if len(files) > 1 else (os.path.dirname(files[0]["p"]) if files else "/")
   if not os.path.isdir(common):
     common = os.path.dirname(common)
+  emit(True)
+  emitted = time.time()
   for f in files:
+    if time.time() - emitted > 15:
+      emit(True)
+      emitted = time.time()
     path = f["p"]
     ext = os.path.splitext(path)[1].lower()
     f["k"] = ext.lstrip(".") or "file"
@@ -358,6 +420,7 @@ def main():
       f["note"] = "not mirrored (survey budget)"
       continue
     try:
+      alarm(per_document)
       if ext == ".pdf":
         text, pages = pdf_text(path, have)
         if pages:
@@ -373,8 +436,13 @@ def main():
       elif ext == ".eml":
         text = eml_text(path)
       extracted = True
+    except Slow:
+      text = ""
+      f["note"] = "not mirrored (took over %d s to read)" % per_document
     except Exception as exc:  # pylint: disable=broad-except
       f["note"] = "text extraction failed: %s" % str(exc)[:80]
+    finally:
+      alarm(0)
     if not extracted:
       continue
     f["chars"] = len(text.strip())
@@ -405,22 +473,7 @@ def main():
           ]) + "\n")
     except OSError:
       pass
-  result = {
-      "ok": True,
-      "scratch": scratch,
-      "python": "%d.%d.%d" % sys.version_info[:3],
-      "modules": modules,
-      "binaries": have,
-      "roots": roots,
-      "common": common,
-      "files": files,
-      "truncated": truncated,
-      "skipped_for_time": skipped_for_time,
-      "elapsed": round(time.time() - started, 1),
-      "user": os.environ.get("USER") or str(os.getuid()),
-  }
-  with open(spec["out"], "w") as f:
-    json.dump(result, f)
+  result = emit(False)
   print("survey: %d files, %.1fs" % (len(files), result["elapsed"]))
 
 
