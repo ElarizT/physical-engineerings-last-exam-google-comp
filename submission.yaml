@@ -1,0 +1,13 @@
+# plumbline: a design-office process around one model.
+# survey -> originate -> gate -> independent check -> correct -> transmit   (see README.md)
+
+name: plumbline
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  # Compact the conversation at this many prompt tokens (cost lever; see docs/RUNBOOK.md).
+  COMPACT_AT_TOKENS: "150000"
+  PYTHONUNBUFFERED: "1"
